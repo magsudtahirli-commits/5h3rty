@@ -11,10 +11,29 @@ import { normalizeSymbol } from '../engine/universe';
 import { safeReadJsonResponse } from '../engine/streamUtils';
 import { asOfPayload, getAsOfMs } from '../engine/timeTravel';
 import { loadTrackedSignals } from '../engine/intelligenceStore';
+import {
+  AI_MEMORY_UPDATED_EVENT,
+  PRICE_ALERTS_UPDATED_EVENT,
+  addAiMemory,
+  addPriceAlert,
+  cancelPriceAlertByMatch,
+  deleteAiMemoryByMatch,
+  formatAlertConditionLabel,
+  loadAiMemories,
+  loadPriceAlerts,
+} from '../engine/aiMemoryStore';
+import {
+  extractAiActions,
+  parseFallbackUserCommand,
+  stripStreamingActionTags,
+} from '../engine/aiMemoryParser';
+import { AiActionBadge, PriceAlertCondition, PriceAlertItem } from '../types/aiMemory';
 import { useTimeTravel } from './TimeTravelPanel';
 import {
   AlertTriangle,
   ArrowUpRight,
+  Bell,
+  Brain,
   Check,
   Copy,
   MessageSquarePlus,
@@ -1033,6 +1052,72 @@ const getReusableMicStream = (): MediaStream | null => {
   return persistentMicStream;
 };
 
+const TRADING_KEYWORDS_RE =
+  /\b(AAPL|NVDA|TSLA|MSFT|AMZN|META|GOOGL|AMD|PLTR|IONQ|CRWV|SMCI|MSTR|SOUN|RGTI|QBTS|COIN|HOOD|SOFI|SPY|QQQ|RSI|MACD|VWAP|EMA|SMA|ADX|ATR|BUY|SELL|STOP|TARGET|CHART|SCREENER|BREAKOUT|CROSSOVER|BULLISH|BEARISH|EARNINGS|NEWS|GAIN|PERCENT|DAY|HOUR|MINUTE)\b/i;
+
+function pickBestRecognitionAlternative(res: any): string {
+  if (!res || !res.length) return '';
+  let best = String(res[0]?.transcript || '');
+  let bestScore = TRADING_KEYWORDS_RE.test(best) ? 1 : 0;
+  for (let i = 1; i < Math.min(res.length, 3); i++) {
+    const alt = String(res[i]?.transcript || '');
+    if (!alt.trim()) continue;
+    const score = TRADING_KEYWORDS_RE.test(alt) ? 1 : 0;
+    if (score > bestScore) {
+      best = alt;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+function normalizeSpokenTradingTerms(raw: string): string {
+  let text = raw.replace(/\s+/g, ' ').trim();
+  if (!text) return '';
+
+  const replacements: Array<[RegExp, string]> = [
+    [/\b(?:i\s+on\s+cue|eye\s+on\s+queue|eye\s+on\s+cue|ion\s+q|i\s+on\s+q)\b/gi, 'IONQ'],
+    [/\b(?:in\s+video|n\s+video|n\s+v\s+d\s+a|envidia)\b/gi, 'NVDA'],
+    [/\b(?:core\s+weave|c\s+r\s+w\s+v)\b/gi, 'CRWV'],
+    [/\b(?:palette\s+tier|palin\s+tier|p\s+l\s+t\s+r)\b/gi, 'PLTR'],
+    [/\b(?:sound\s+hound|s\s+o\s+u\s+n)\b/gi, 'SOUN'],
+    [/\b(?:q\s+q\s+q|triple\s+q)\b/gi, 'QQQ'],
+    [/\b(?:s\s+p\s+y|spyder)\b/gi, 'SPY'],
+    [/\b(?:a\s+a\s+p\s+l)\b/gi, 'AAPL'],
+    [/\b(?:m\s+s\s+f\s+t)\b/gi, 'MSFT'],
+    [/\b(?:t\s+s\s+l\s+a)\b/gi, 'TSLA'],
+    [/\b(?:a\s+m\s+z\s+n)\b/gi, 'AMZN'],
+    [/\b(?:a\s+m\s+d)\b/gi, 'AMD'],
+    [/\b(?:s\s+m\s+c\s+i)\b/gi, 'SMCI'],
+    [/\b(?:m\s+s\s+t\s+r)\b/gi, 'MSTR'],
+    [/\b(?:r\s+g\s+t\s+i)\b/gi, 'RGTI'],
+    [/\b(?:q\s+b\s+t\s+s)\b/gi, 'QBTS'],
+    [/\b(?:mac\s*d|make\s*d|mock\s*d|mac\s+dee|m\s+a\s+c\s+d)\b/gi, 'MACD'],
+    [/\b(?:v\s*wap|view\s+app|v\s*app|v\s+w\s+a\s+p)\b/gi, 'VWAP'],
+    [/\b(?:r\s+s\s+i)\b/gi, 'RSI'],
+    [/\b(?:a\s+d\s+x)\b/gi, 'ADX'],
+    [/\b(?:a\s+t\s+r)\b/gi, 'ATR'],
+    [/\b(?:e\s+m\s+a)\b/gi, 'EMA'],
+    [/\b(?:s\s+m\s+a)\b/gi, 'SMA'],
+    [/\bstrong\s+by\b/gi, 'strong buy'],
+    [/\bstop\s+(?:lose|lost)\b/gi, 'stop loss'],
+    [/\bcross\s+over\b/gi, 'crossover'],
+    [/\bfive\s+day\b/gi, '5 day'],
+    [/\bfourteen\s+day\b/gi, '14 day'],
+    [/\bfour\s+hour\b/gi, '4 hour'],
+    [/\bfifteen\s+minute\b/gi, '15 minute'],
+    [/\bfive\s+minute\b/gi, '5 minute'],
+  ];
+
+  for (const [pattern, target] of replacements) {
+    text = text.replace(pattern, target);
+  }
+
+  // Collapse accidental repeated leading phrase from restart overlap (e.g. "stop check AAPL stop check AAPL")
+  text = text.replace(/\b(\S+(?:\s+\S+){0,3})\s+\1\b/gi, '$1');
+  return text.replace(/\s+/g, ' ').trim();
+}
+
 // Module-level single-speaker lock so multiple mounted AI tabs can never talk over each other.
 let activeGlobalTtsStop: (() => void) | null = null;
 
@@ -1089,6 +1174,60 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
     return 'Andrew';
   });
 
+  const [memoryCount, setMemoryCount] = useState<number>(() => loadAiMemories().length);
+  const [activeAlertCount, setActiveAlertCount] = useState<number>(
+    () => loadPriceAlerts().filter((a) => a.status === 'ACTIVE').length
+  );
+
+  useEffect(() => {
+    const syncMem = () => setMemoryCount(loadAiMemories().length);
+    const syncAlerts = () =>
+      setActiveAlertCount(loadPriceAlerts().filter((a) => a.status === 'ACTIVE').length);
+    const onAlertFired = (e: Event) => {
+      const alert = (e as CustomEvent<PriceAlertItem>).detail;
+      if (!alert || !alert.symbol) return;
+      const sig = alert.triggeredSignal;
+      const hitPrice = formatPrice(alert.triggeredPrice ?? alert.targetPrice);
+      const targetStr = formatPrice(alert.targetPrice);
+      const summary = sig
+        ? `**Price Alert Triggered: ${alert.symbol} hit ${hitPrice}** (target ${targetStr})\n\nThe app signal engine just ran on the **${sig.timeframe}** chart and generated **${sig.signal}** (${sig.confidence}% confidence, score ${sig.score}, Grade ${sig.grade}).\n\n` +
+          [
+            sig.entryZone ? `- **Entry zone:** ${sig.entryZone}` : null,
+            sig.stopLoss != null ? `- **Stop-loss:** ${formatPrice(sig.stopLoss)}` : null,
+            sig.takeProfit != null ? `- **Take-profit:** ${formatPrice(sig.takeProfit)}` : null,
+          ]
+            .filter(Boolean)
+            .join('\n')
+        : `**Price Alert Triggered: ${alert.symbol} hit ${hitPrice}** (target ${targetStr}). Open the chart or ask me to check the latest setup.`;
+
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `alert-${alert.id}-${Date.now()}`,
+          role: 'assistant',
+          content: summary,
+          timestamp: Date.now(),
+          actions: [
+            {
+              id: `badge-hit-${alert.id}`,
+              kind: 'alert_created',
+              label: `${alert.symbol} hit ${hitPrice}${sig ? ` · ${sig.signal}` : ''}`,
+              symbol: alert.symbol,
+            },
+          ],
+        },
+      ]);
+    };
+    window.addEventListener(AI_MEMORY_UPDATED_EVENT, syncMem);
+    window.addEventListener(PRICE_ALERTS_UPDATED_EVENT, syncAlerts);
+    window.addEventListener('maqsud:alert-signal-fired', onAlertFired);
+    return () => {
+      window.removeEventListener(AI_MEMORY_UPDATED_EVENT, syncMem);
+      window.removeEventListener(PRICE_ALERTS_UPDATED_EVENT, syncAlerts);
+      window.removeEventListener('maqsud:alert-signal-fired', onAlertFired);
+    };
+  }, []);
+
   const timeTravel = useTimeTravel();
   const activeAsOfMs = getAsOfMs(timeTravel);
   const activeAsOfTz = timeTravel.timezone;
@@ -1131,7 +1270,10 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
   const audioChunksRef = useRef<Blob[]>([]);
   const sendMessageRef = useRef<((q: string, opts?: { interrupt?: boolean }) => Promise<void>) | null>(null);
   const voiceTranscriptRef = useRef<string>('');
+  const voiceCommittedRef = useRef<string>('');
   const voiceInterimRef = useRef<string>('');
+  const bargeInPrefixRef = useRef<string>('');
+  const transcribeConfiguredRef = useRef<boolean>(true);
   const voiceBaseInputRef = useRef<string>('');
   const heardAudioRef = useRef<boolean>(false);
   const speechAboveSinceRef = useRef<number>(0);
@@ -1146,7 +1288,7 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
   const listeningRef = useRef<boolean>(false);
   const transcribingRef = useRef<boolean>(false);
   const startListeningTurnRef = useRef<
-    ((opts?: { fromAutoResume?: boolean; fromBargeIn?: boolean }) => Promise<void>) | null
+    ((opts?: { fromAutoResume?: boolean; fromBargeIn?: boolean; initialTranscript?: string }) => Promise<void>) | null
   >(null);
   const bargeInCtxRef = useRef<AudioContext | null>(null);
   const bargeInRafRef = useRef<number | null>(null);
@@ -1848,8 +1990,10 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
       void audioCtxRef.current.close().catch(() => {});
       audioCtxRef.current = null;
     }
-    // Keep the granted MediaStream alive (muted) so subsequent clicks never re-prompt.
-    if (mediaStreamRef.current) {
+    // Keep the granted MediaStream alive so subsequent clicks never re-prompt.
+    // Only mute tracks when hands-free Live Voice Call is NOT active, so the barge-in monitor
+    // can immediately hear the user interrupt while the AI is thinking or speaking.
+    if (mediaStreamRef.current && !liveVoiceModeRef.current) {
       for (const track of mediaStreamRef.current.getAudioTracks()) {
         try {
           track.enabled = false;
@@ -1890,7 +2034,11 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
           cleanupAudioHardware();
           setListening(false);
           if (!discardAudio && !hasFinalizedVoiceRef.current) {
-            const srText = `${voiceTranscriptRef.current} ${voiceInterimRef.current}`.trim();
+            const srText = [voiceCommittedRef.current, voiceTranscriptRef.current, voiceInterimRef.current]
+              .filter(Boolean)
+              .join(' ')
+              .trim();
+            voiceCommittedRef.current = '';
             voiceTranscriptRef.current = '';
             voiceInterimRef.current = '';
             if (srText) {
@@ -1904,7 +2052,11 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
         cleanupAudioHardware();
         setListening(false);
         if (!discardAudio && !hasFinalizedVoiceRef.current) {
-          const srText = `${voiceTranscriptRef.current} ${voiceInterimRef.current}`.trim();
+          const srText = [voiceCommittedRef.current, voiceTranscriptRef.current, voiceInterimRef.current]
+            .filter(Boolean)
+            .join(' ')
+            .trim();
+          voiceCommittedRef.current = '';
           voiceTranscriptRef.current = '';
           voiceInterimRef.current = '';
           if (srText) {
@@ -1919,7 +2071,7 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
 
   const finishWithTranscript = useCallback(
     (rawSpoken: string) => {
-      const cleaned = rawSpoken.trim();
+      const cleaned = normalizeSpokenTradingTerms(rawSpoken);
       if (!cleaned) {
         if (liveVoiceModeRef.current) {
           setVoiceNotice(null);
@@ -1990,6 +2142,9 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
         });
         const data = await resp.json().catch(() => null);
         if (!resp.ok) {
+          if (resp.status === 503) {
+            transcribeConfiguredRef.current = false;
+          }
           if (fallbackText) {
             finishWithTranscript(fallbackText);
           } else {
@@ -1998,7 +2153,12 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
           return;
         }
         const text = typeof data?.text === 'string' ? data.text.trim() : '';
-        finishWithTranscript(text || fallbackText);
+        const combinedFallback =
+          bargeInPrefixRef.current && text && !text.toLowerCase().startsWith(bargeInPrefixRef.current.toLowerCase().slice(0, 6))
+            ? `${bargeInPrefixRef.current} ${text}`.trim()
+            : text;
+        bargeInPrefixRef.current = '';
+        finishWithTranscript(combinedFallback || fallbackText);
       } catch {
         if (fallbackText) {
           finishWithTranscript(fallbackText);
@@ -2013,9 +2173,10 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
   );
 
   const toggleVoiceInput = useCallback(
-    async (opts?: { fromAutoResume?: boolean; fromBargeIn?: boolean }) => {
+    async (opts?: { fromAutoResume?: boolean; fromBargeIn?: boolean; initialTranscript?: string }) => {
       const isAutoResume = Boolean(opts?.fromAutoResume);
       const isBargeIn = Boolean(opts?.fromBargeIn);
+      const initialSpoken = typeof opts?.initialTranscript === 'string' ? opts.initialTranscript.trim() : '';
       // Always stop AI voice output first so the microphone never hears itself.
       if (!isAutoResume || isBargeIn) {
         stopBargeInMonitor();
@@ -2058,10 +2219,16 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
       : promptInput.trim()
       ? `${promptInput.trim()} `
       : '';
+    // Preserve any opening word captured during hands-free barge-in so it is never dropped
+    bargeInPrefixRef.current = isBargeIn ? initialSpoken : '';
+    voiceCommittedRef.current = isBargeIn ? initialSpoken : '';
     voiceTranscriptRef.current = '';
     voiceInterimRef.current = '';
+    if (isBargeIn && initialSpoken) {
+      setPromptInput(initialSpoken);
+    }
     audioChunksRef.current = [];
-    heardAudioRef.current = false;
+    heardAudioRef.current = Boolean(isBargeIn && initialSpoken);
     speechAboveSinceRef.current = 0;
     recRestartCountRef.current = 0;
     hasFinalizedVoiceRef.current = false;
@@ -2186,12 +2353,11 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
             } else {
               speechAboveSinceRef.current = 0;
             }
-            // Auto-stop and send after silence once real speech has been detected
-            // (slightly snappier in hands-free Live Voice mode)
-            const silenceCutoffMs = liveVoiceModeRef.current ? 1450 : 1800;
+            // Auto-stop and send after a natural pause once real speech has been detected
+            const silenceCutoffMs = liveVoiceModeRef.current ? 1650 : 1900;
             if (
               heardAudioRef.current &&
-              now - startedAt > 850 &&
+              now - startedAt > 950 &&
               now - lastSoundAtRef.current > silenceCutoffMs
             ) {
               stopListening(false);
@@ -2239,17 +2405,30 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
 
             if (!shouldProcess || hasFinalizedVoiceRef.current) return;
 
-            const srText = `${voiceTranscriptRef.current} ${voiceInterimRef.current}`.trim();
+            const srText = [voiceCommittedRef.current, voiceTranscriptRef.current, voiceInterimRef.current]
+              .filter(Boolean)
+              .join(' ')
+              .trim();
+            voiceCommittedRef.current = '';
             voiceTranscriptRef.current = '';
             voiceInterimRef.current = '';
 
+            const blob = new Blob(chunks, { type: finalMime });
+            // Prefer high-accuracy Gemini 3.5 Transcribe on the recorded audio whenever configured,
+            // falling back cleanly to the complete normalized browser transcript if unavailable.
+            if (blob.size >= 400 && transcribeConfiguredRef.current) {
+              hasFinalizedVoiceRef.current = true;
+              void transcribeAudioBlob(blob, finalMime, srText);
+              return;
+            }
+
             if (srText) {
+              bargeInPrefixRef.current = '';
               hasFinalizedVoiceRef.current = true;
               finishWithTranscript(srText);
               return;
             }
 
-            const blob = new Blob(chunks, { type: finalMime });
             if (blob.size >= 400) {
               hasFinalizedVoiceRef.current = true;
               void transcribeAudioBlob(blob, finalMime, '');
@@ -2281,30 +2460,34 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
           rec.lang = 'en-US';
           rec.continuous = true;
           rec.interimResults = true;
-          rec.maxAlternatives = 1;
+          rec.maxAlternatives = 3;
 
           rec.onresult = (event: any) => {
             let finalSeg = '';
             let interimSeg = '';
             for (let i = 0; i < event.results.length; i++) {
               const res = event.results[i];
-              const text = String(res?.[0]?.transcript || '');
+              const text = pickBestRecognitionAlternative(res);
               if (res.isFinal) finalSeg += text + ' ';
               else interimSeg += text;
             }
             voiceTranscriptRef.current = finalSeg.trim();
             voiceInterimRef.current = interimSeg.trim();
-            const combined = `${voiceBaseInputRef.current}${finalSeg}${interimSeg}`.trimStart();
+            const fullSpoken = [voiceCommittedRef.current, voiceTranscriptRef.current, voiceInterimRef.current]
+              .filter(Boolean)
+              .join(' ')
+              .trim();
+            const combined = `${voiceBaseInputRef.current}${fullSpoken}`.trimStart();
             setPromptInput(combined);
             if (textareaRef.current) {
               textareaRef.current.style.height = 'auto';
               textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 140)}px`;
             }
-            if (finalSeg.trim() || interimSeg.trim()) {
+            if (fullSpoken) {
               heardAudioRef.current = true;
               lastSoundAtRef.current = Date.now();
               if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
-              const srSilenceMs = liveVoiceModeRef.current ? 1450 : 1800;
+              const srSilenceMs = liveVoiceModeRef.current ? 1650 : 1900;
               silenceTimerRef.current = setTimeout(() => {
                 silenceTimerRef.current = null;
                 if (shouldTranscribeOnStopRef.current && heardAudioRef.current) {
@@ -2316,16 +2499,19 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
 
           rec.onspeechend = () => {
             const hasWords = Boolean(
-              voiceTranscriptRef.current.trim() || voiceInterimRef.current.trim()
+              voiceCommittedRef.current.trim() ||
+                voiceTranscriptRef.current.trim() ||
+                voiceInterimRef.current.trim()
             );
             if (!shouldTranscribeOnStopRef.current || !hasWords) return;
             if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
+            const endPauseMs = liveVoiceModeRef.current ? 1600 : 1850;
             silenceTimerRef.current = setTimeout(() => {
               silenceTimerRef.current = null;
               if (shouldTranscribeOnStopRef.current && heardAudioRef.current) {
                 stopListening(false);
               }
-            }, 950);
+            }, endPauseMs);
           };
 
           rec.onerror = (evt: any) => {
@@ -2339,12 +2525,27 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
 
           rec.onend = () => {
             recognitionRef.current = null;
+            // Commit any finalized/interim text before Chrome restarts SpeechRecognition
+            // so mid-sentence pauses NEVER erase the first half of the user's question.
+            const pendingSeg = [voiceTranscriptRef.current, voiceInterimRef.current]
+              .filter(Boolean)
+              .join(' ')
+              .trim();
+            if (pendingSeg) {
+              voiceCommittedRef.current = [voiceCommittedRef.current, pendingSeg]
+                .filter(Boolean)
+                .join(' ')
+                .trim();
+              voiceTranscriptRef.current = '';
+              voiceInterimRef.current = '';
+            }
+
             if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
               // Chrome ends SpeechRecognition early after brief pauses — restart transparently.
               if (
                 shouldTranscribeOnStopRef.current &&
                 !hasFinalizedVoiceRef.current &&
-                recRestartCountRef.current < 5
+                recRestartCountRef.current < 8
               ) {
                 recRestartCountRef.current += 1;
                 if (recRestartTimerRef.current) clearTimeout(recRestartTimerRef.current);
@@ -2358,17 +2559,19 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
                   ) {
                     startRecognitionInstance();
                   }
-                }, 120);
+                }, 90);
               }
               return;
             }
 
-            const srText = `${voiceTranscriptRef.current} ${voiceInterimRef.current}`.trim();
+            const srText = voiceCommittedRef.current.trim();
+            voiceCommittedRef.current = '';
             voiceTranscriptRef.current = '';
             voiceInterimRef.current = '';
             cleanupAudioHardware();
             setListening(false);
             if (shouldTranscribeOnStopRef.current && srText && !hasFinalizedVoiceRef.current) {
+              bargeInPrefixRef.current = '';
               hasFinalizedVoiceRef.current = true;
               finishWithTranscript(srText);
             } else if (shouldTranscribeOnStopRef.current && liveVoiceModeRef.current && !hasFinalizedVoiceRef.current) {
@@ -2401,22 +2604,22 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
     startListeningTurnRef.current = toggleVoiceInput;
   }, [toggleVoiceInput]);
 
-  // Hands-free voice barge-in: while Live Voice is active and the AI is speaking or thinking,
-  // monitor the already-granted echo-cancelled mic for sustained human speech and immediately
-  // cut off the AI to listen without requiring a button press.
-  useEffect(() => {
-    const shouldMonitor =
-      liveVoiceMode && (Boolean(speakingId) || sending) && !listening && !transcribing;
+  // Keep barge-in monitor continuously active across thinking -> speaking transitions
+  // without tearing down the AudioContext or resetting the calibration window.
+  const shouldBargeInMonitor =
+    liveVoiceMode && (Boolean(speakingId) || sending) && !listening && !transcribing;
 
-    if (!shouldMonitor) {
+  // Hands-free voice barge-in: while Live Voice is active and the AI is speaking or thinking,
+  // monitor the already-granted echo-cancelled mic (Web Audio voice band + optional SpeechRecognition)
+  // for human speech and immediately stop the AI to listen without pressing any button.
+  useEffect(() => {
+    if (!shouldBargeInMonitor) {
       stopBargeInMonitor();
       return;
     }
 
     const stream = getReusableMicStream();
     if (!stream || typeof window === 'undefined') return;
-    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-    if (!AudioCtx) return;
 
     stopBargeInMonitor();
     for (const track of stream.getAudioTracks()) {
@@ -2428,110 +2631,206 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
     }
 
     let cancelled = false;
-    try {
-      const ctx = new AudioCtx();
-      bargeInCtxRef.current = ctx;
-      bargeInActiveRef.current = true;
-      bargeInAboveSinceRef.current = 0;
+    let triggered = false;
+    let bargeRec: any = null;
 
-      if (ctx.state === 'suspended') {
-        void ctx.resume().catch(() => {});
-      }
-
-      const source = ctx.createMediaStreamSource(stream);
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 512;
-      analyser.smoothingTimeConstant = 0.45;
-      source.connect(analyser);
-
-      const dataArray = new Uint8Array(analyser.fftSize);
-      const startedAt = Date.now();
-      let bleedFloor = 0.015;
-      let bleedSamples = 0;
-
-      const tick = () => {
-        if (
-          cancelled ||
-          !bargeInActiveRef.current ||
-          !liveVoiceModeRef.current ||
-          listeningRef.current ||
-          transcribingRef.current
-        ) {
-          return;
+    const triggerInterrupt = (initialTranscript?: string) => {
+      if (cancelled || triggered || !liveVoiceModeRef.current) return;
+      if (listeningRef.current || transcribingRef.current) return;
+      triggered = true;
+      if (bargeRec) {
+        try {
+          bargeRec.onresult = null;
+          bargeRec.onerror = null;
+          bargeRec.onend = null;
+          bargeRec.stop();
+        } catch {
+          // ignore
         }
+        bargeRec = null;
+      }
+      stopBargeInMonitor();
+      clearLiveVoiceResumeTimer();
+      // Cut off the AI response and audio playback immediately
+      chatAbortRef.current?.abort();
+      sendingRef.current = false;
+      setSending(false);
+      setThinkingPhase(false);
+      stopSpeaking();
+      void startListeningTurnRef.current?.({
+        fromAutoResume: true,
+        fromBargeIn: true,
+        initialTranscript,
+      });
+    };
+
+    // Fast word-level interrupt via browser SpeechRecognition when available (works even with soft speech)
+    const SpeechRec =
+      (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (SpeechRec) {
+      try {
+        const rec = new SpeechRec();
+        rec.continuous = true;
+        rec.interimResults = true;
+        rec.lang = 'en-US';
+        rec.onresult = (event: any) => {
+          if (cancelled || triggered || !liveVoiceModeRef.current) return;
+          for (let i = event.resultIndex; i < event.results.length; i++) {
+            const txt = String(event.results[i]?.[0]?.transcript || '').trim();
+            if (txt.length >= 2) {
+              triggerInterrupt(txt);
+              return;
+            }
+          }
+        };
+        rec.onerror = () => {
+          // Web Audio monitor remains active as primary fallback
+        };
+        rec.onend = () => {
+          bargeRec = null;
+        };
+        bargeRec = rec;
+        rec.start();
+      } catch {
+        bargeRec = null;
+      }
+    }
+
+    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+    if (AudioCtx) {
+      try {
+        const ctx = new AudioCtx();
+        bargeInCtxRef.current = ctx;
+        bargeInActiveRef.current = true;
+        bargeInAboveSinceRef.current = 0;
+
         if (ctx.state === 'suspended') {
           void ctx.resume().catch(() => {});
         }
-        analyser.getByteTimeDomainData(dataArray);
-        let sumSq = 0;
-        for (let i = 0; i < dataArray.length; i++) {
-          const sample = (dataArray[i] - 128) / 128;
-          sumSq += sample * sample;
-        }
-        const rms = Math.sqrt(sumSq / Math.max(dataArray.length, 1));
-        const now = Date.now();
-        const elapsed = now - startedAt;
 
-        // Ignore the first 380ms after AI starts speaking/thinking so button taps or initial
-        // speaker pops never false-trigger an interrupt.
-        if (elapsed < 380) {
-          bargeInAboveSinceRef.current = 0;
-          bargeInRafRef.current = requestAnimationFrame(tick);
-          return;
-        }
+        const source = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 512;
+        analyser.smoothingTimeConstant = 0.35;
+        source.connect(analyser);
 
-        // Adaptively track speaker bleed / ambient noise floor past hardware echo cancellation
-        if (elapsed < 1050) {
-          bleedSamples += 1;
-          bleedFloor = Math.max(bleedFloor, bleedFloor + (rms - bleedFloor) / bleedSamples);
-          bargeInAboveSinceRef.current = 0;
-          bargeInRafRef.current = requestAnimationFrame(tick);
-          return;
-        }
+        const timeData = new Uint8Array(analyser.fftSize);
+        const freqData = new Uint8Array(analyser.frequencyBinCount);
+        const sampleRate = ctx.sampleRate || 48000;
+        const binHz = sampleRate / analyser.fftSize;
+        const voiceBinStart = Math.max(1, Math.floor(250 / binHz));
+        const voiceBinEnd = Math.min(freqData.length - 1, Math.ceil(3400 / binHz));
 
-        // Require voice to be clearly louder than the speaker bleed floor AND sustained >= 260ms
-        const interruptThreshold = Math.max(0.085, Math.min(0.26, bleedFloor * 2.4 + 0.032));
-        if (rms > interruptThreshold) {
-          if (!bargeInAboveSinceRef.current) {
-            bargeInAboveSinceRef.current = now;
-          } else if (now - bargeInAboveSinceRef.current >= 260) {
-            stopBargeInMonitor();
-            clearLiveVoiceResumeTimer();
-            chatAbortRef.current?.abort();
-            sendingRef.current = false;
-            setSending(false);
-            setThinkingPhase(false);
-            stopSpeaking();
-            void startListeningTurnRef.current?.({ fromAutoResume: true, fromBargeIn: true });
+        const startedAt = Date.now();
+        let bleedFloor = 0.009;
+        let baselineSamples = 0;
+
+        const tick = () => {
+          if (
+            cancelled ||
+            triggered ||
+            !bargeInActiveRef.current ||
+            !liveVoiceModeRef.current ||
+            listeningRef.current ||
+            transcribingRef.current
+          ) {
             return;
           }
-        } else {
-          // Gently track changing room noise when below threshold
-          bleedFloor = bleedFloor * 0.96 + rms * 0.04;
-          bargeInAboveSinceRef.current = 0;
-        }
+          // Ensure mic track stays enabled throughout the AI speaking turn
+          for (const track of stream.getAudioTracks()) {
+            if (!track.enabled) {
+              try {
+                track.enabled = true;
+              } catch {
+                // ignore
+              }
+            }
+          }
+          if (ctx.state === 'suspended') {
+            void ctx.resume().catch(() => {});
+          }
+
+          analyser.getByteTimeDomainData(timeData);
+          let sumSq = 0;
+          for (let i = 0; i < timeData.length; i++) {
+            const sample = (timeData[i] - 128) / 128;
+            sumSq += sample * sample;
+          }
+          const rms = Math.sqrt(sumSq / Math.max(timeData.length, 1));
+
+          analyser.getByteFrequencyData(freqData);
+          let voiceSum = 0;
+          let voiceCount = 0;
+          for (let b = voiceBinStart; b <= voiceBinEnd; b++) {
+            voiceSum += freqData[b];
+            voiceCount += 1;
+          }
+          const voiceBandAvg = voiceCount > 0 ? voiceSum / voiceCount : 0;
+
+          const now = Date.now();
+          const elapsed = now - startedAt;
+
+          // Brief 220ms guard only to skip click/pop transients when the call button turns over
+          if (elapsed < 220) {
+            bargeInAboveSinceRef.current = 0;
+            bargeInRafRef.current = requestAnimationFrame(tick);
+            return;
+          }
+
+          // Smoothly track quiet room / echo-cancelled bleed without letting early speech poison the floor
+          if (elapsed < 550 && rms < 0.045) {
+            baselineSamples += 1;
+            bleedFloor = bleedFloor + (rms - bleedFloor) / Math.min(baselineSamples + 1, 12);
+          }
+
+          // Tuned for normal speaking volume on echo-cancelled laptop/phone mics
+          const interruptThreshold = Math.max(0.028, Math.min(0.11, bleedFloor * 2.1 + 0.016));
+          const isHumanVoiceEnergy = rms > interruptThreshold && voiceBandAvg > 16;
+
+          if (isHumanVoiceEnergy) {
+            if (!bargeInAboveSinceRef.current) {
+              bargeInAboveSinceRef.current = now;
+            } else if (now - bargeInAboveSinceRef.current >= 150) {
+              triggerInterrupt();
+              return;
+            }
+          } else {
+            // Gently adapt floor to room noise without spiking on loud bursts
+            if (rms < interruptThreshold) {
+              bleedFloor = bleedFloor * 0.96 + Math.min(rms, 0.04) * 0.04;
+            }
+            bargeInAboveSinceRef.current = 0;
+          }
+
+          bargeInRafRef.current = requestAnimationFrame(tick);
+        };
 
         bargeInRafRef.current = requestAnimationFrame(tick);
-      };
-
-      bargeInRafRef.current = requestAnimationFrame(tick);
-    } catch {
-      stopBargeInMonitor();
+      } catch {
+        stopBargeInMonitor();
+      }
     }
 
     return () => {
       cancelled = true;
+      if (bargeRec) {
+        try {
+          bargeRec.onresult = null;
+          bargeRec.onerror = null;
+          bargeRec.onend = null;
+          bargeRec.stop();
+        } catch {
+          // ignore
+        }
+        bargeRec = null;
+      }
       stopBargeInMonitor();
     };
   }, [
     clearLiveVoiceResumeTimer,
-    listening,
-    liveVoiceMode,
-    sending,
-    speakingId,
+    shouldBargeInMonitor,
     stopBargeInMonitor,
     stopSpeaking,
-    transcribing,
   ]);
 
   const stopLiveVoiceMode = useCallback(() => {
@@ -2575,6 +2874,8 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
           const provider = data.ttsProvider === 'gemini' ? 'gemini' : 'neural-male';
           ttsConfiguredRef.current = ttsReady;
           ttsProviderRef.current = provider;
+          transcribeConfiguredRef.current =
+            typeof data.transcribeConfigured === 'boolean' ? data.transcribeConfigured : true;
           setAiStatus({
             configured: data.configured,
             ttsConfigured: ttsReady,
@@ -2796,6 +3097,32 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
           ? targetEval.holdDays
           : targetHoldDays;
 
+      const aiMemoryPayload = loadAiMemories()
+        .slice(0, 40)
+        .map((m) => ({
+          category: m.category,
+          symbol: m.symbol,
+          text: m.text,
+        }));
+      const priceAlertsPayload = loadPriceAlerts()
+        .slice(0, 30)
+        .map((a) => ({
+          symbol: a.symbol,
+          targetPrice: a.targetPrice,
+          condition: a.condition,
+          status: a.status,
+          timeframe: a.timeframe,
+          note: a.note,
+          lastCheckedPrice: a.lastCheckedPrice ?? null,
+          triggeredSignal: a.triggeredSignal
+            ? {
+                signal: a.triggeredSignal.signal,
+                confidence: a.triggeredSignal.confidence,
+                score: a.triggeredSignal.score,
+              }
+            : null,
+        }));
+
       const payloadBody = JSON.stringify({
         symbol: targetEval?.symbol,
         holdDays: targetEval ? resolvedTargetHoldDays : undefined,
@@ -2809,6 +3136,8 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
           : undefined,
         appCharts: appChartsPayload.length > 0 ? appChartsPayload : undefined,
         recentAppSignals: recentAppSignalsPayload.length > 0 ? recentAppSignalsPayload : undefined,
+        aiMemory: aiMemoryPayload.length > 0 ? aiMemoryPayload : undefined,
+        priceAlerts: priceAlertsPayload.length > 0 ? priceAlertsPayload : undefined,
         messages: nextThread.map((m) => ({
           role: m.role,
           content: m.content,
@@ -2872,11 +3201,12 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
               }
             } else if (event.type === 'delta' && typeof event.content === 'string') {
               accumulated += event.content;
-              streamedRawText += event.content;
+              const visibleStreamText = stripStreamingActionTags(accumulated);
+              streamedRawText = visibleStreamText;
               setThinkingPhase(false);
-              setStreamingContent(accumulated);
-              // Start speaking the first completed line/sentence immediately during streaming.
-              flushLiveSpeech(streamedRawText, false);
+              setStreamingContent(visibleStreamText);
+              // Start speaking the first completed line/sentence immediately during streaming (tags stripped).
+              flushLiveSpeech(visibleStreamText, false);
             } else if (event.type === 'done') {
               if (event.model) activeModel = String(event.model);
               if (typeof event.content === 'string' && event.content.trim()) {
@@ -2990,12 +3320,117 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
           throw new Error('AI could not generate a reply for that message. Please try again.');
         }
 
+        const parsedActions = extractAiActions(accumulated.trim());
+        const fallbackCmd = parseFallbackUserCommand(trimmed, targetEval?.symbol);
+        const appliedBadges: AiActionBadge[] = [];
+
+        // Memory saves from AI tags (or fallback explicit "remember ..." command)
+        const memSaves = [...parsedActions.memorySaves];
+        if (memSaves.length === 0 && fallbackCmd.memorySave) {
+          memSaves.push(fallbackCmd.memorySave);
+        }
+        for (const ms of memSaves) {
+          const saved = addAiMemory({
+            text: ms.text,
+            category: ms.category,
+            symbol: ms.symbol,
+            source: 'chat',
+          });
+          if (saved) {
+            appliedBadges.push({
+              id: `act-ms-${saved.id}`,
+              kind: 'memory_saved',
+              label: `Saved to memory: ${saved.text.length > 48 ? `${saved.text.slice(0, 48)}…` : saved.text}`,
+              symbol: saved.symbol,
+            });
+          }
+        }
+
+        // Memory deletes from AI tags
+        for (const md of parsedActions.memoryDeletes) {
+          const removed = deleteAiMemoryByMatch(md.match);
+          if (removed.length > 0) {
+            appliedBadges.push({
+              id: `act-md-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              kind: 'memory_deleted',
+              label: `Removed ${removed.length} memor${removed.length === 1 ? 'y' : 'ies'} matching "${md.match}"`,
+            });
+          }
+        }
+
+        // Alert cancellations from AI tags (or fallback cancel command)
+        const cancels = [...parsedActions.alertCancels];
+        if (cancels.length === 0 && fallbackCmd.alertCancel) {
+          cancels.push(fallbackCmd.alertCancel);
+        }
+        for (const ac of cancels) {
+          const removed = cancelPriceAlertByMatch(ac.symbol, ac.targetPrice);
+          if (removed.length > 0) {
+            appliedBadges.push({
+              id: `act-ac-${ac.symbol}-${Date.now()}`,
+              kind: 'alert_cancelled',
+              label: `Cancelled ${removed.length} ${ac.symbol} alert${removed.length === 1 ? '' : 's'}`,
+              symbol: ac.symbol,
+            });
+          }
+        }
+
+        // Alert creates from AI tags (or fallback "alert me when X hits Y" command)
+        const creates = [...parsedActions.alertCreates];
+        if (creates.length === 0 && fallbackCmd.alertCreate) {
+          creates.push(fallbackCmd.alertCreate);
+        }
+        for (const cr of creates) {
+          let liveQuotePrice: number | null = null;
+          if (!cr.condition) {
+            try {
+              const qRes = await fetch(`/api/alerts/quote?symbol=${encodeURIComponent(cr.symbol)}`);
+              if (qRes.ok) {
+                const qJson = await qRes.json();
+                if (typeof qJson?.price === 'number' && qJson.price > 0) {
+                  liveQuotePrice = qJson.price;
+                }
+              }
+            } catch {
+              // fallback to TOUCH
+            }
+          }
+          const resolvedCond: PriceAlertCondition =
+            cr.condition ||
+            (liveQuotePrice != null && cr.targetPrice > liveQuotePrice
+              ? 'ABOVE'
+              : liveQuotePrice != null && cr.targetPrice < liveQuotePrice
+              ? 'BELOW'
+              : 'TOUCH');
+          const created = addPriceAlert({
+            symbol: cr.symbol,
+            targetPrice: cr.targetPrice,
+            condition: resolvedCond,
+            timeframe: cr.timeframe || targetEval?.timeframe || '15m',
+            holdDays: cr.holdDays ?? targetEval?.holdDays,
+            note: cr.note,
+            createdFrom: 'chat',
+            lastCheckedPrice: liveQuotePrice,
+          });
+          if (created) {
+            appliedBadges.push({
+              id: `act-cr-${created.id}`,
+              kind: 'alert_created',
+              label: `Alert set: ${created.symbol} ${formatAlertConditionLabel(created.condition)} ${formatPrice(created.targetPrice)} (${created.timeframe})`,
+              detail: 'Sends live app signal when hit',
+              symbol: created.symbol,
+            });
+          }
+        }
+
+        const displayContent = parsedActions.cleanText || stripStreamingActionTags(accumulated.trim());
         const assistantMsg: AiChatMessage = {
           id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           role: 'assistant',
-          content: accumulated.trim(),
+          content: displayContent,
           model: activeModel,
           timestamp: Date.now(),
+          actions: appliedBadges.length > 0 ? appliedBadges : undefined,
         };
         setMessages((prev) => [...prev, assistantMsg]);
         setStreamingContent('');
@@ -3011,16 +3446,19 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
       } catch (err: any) {
         if (err?.name === 'AbortError' || controller.signal.aborted) {
           if (accumulated.trim()) {
-            setMessages((prev) => [
-              ...prev,
-              {
-                id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-                role: 'assistant',
-                content: accumulated.trim(),
-                model: activeModel,
-                timestamp: Date.now(),
-              },
-            ]);
+            const cleanAborted = stripStreamingActionTags(accumulated.trim());
+            if (cleanAborted) {
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                  role: 'assistant',
+                  content: cleanAborted,
+                  model: activeModel,
+                  timestamp: Date.now(),
+                },
+              ]);
+            }
           }
           setStreamingContent('');
           return;
@@ -3260,6 +3698,38 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
               <ArrowUpRight className="w-3 h-3 text-[#2962FF]" />
             </button>
           )}
+          <button
+            type="button"
+            onClick={() =>
+              window.dispatchEvent(
+                new CustomEvent('maqsud:open-memory-alerts', { detail: { tab: 'memory' } })
+              )
+            }
+            className="px-2.5 py-1.5 bg-[#1E222D] hover:bg-[#2A2E39] border border-[#363A45] rounded-md text-[11px] font-medium text-[#D1D4DC] inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
+            title="View & manage AI memory"
+          >
+            <Brain className="w-3.5 h-3.5 text-[#60A5FA]" />
+            <span className="hidden sm:inline">Memory</span>
+            {memoryCount > 0 && (
+              <span className="font-mono text-[10px] text-[#60A5FA]">{memoryCount}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              window.dispatchEvent(
+                new CustomEvent('maqsud:open-memory-alerts', { detail: { tab: 'alerts' } })
+              )
+            }
+            className="px-2.5 py-1.5 bg-[#1E222D] hover:bg-[#2A2E39] border border-[#363A45] rounded-md text-[11px] font-medium text-[#D1D4DC] inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
+            title="View & manage live price alerts"
+          >
+            <Bell className="w-3.5 h-3.5 text-[#FCD34D]" />
+            <span className="hidden sm:inline">Alerts</span>
+            {activeAlertCount > 0 && (
+              <span className="font-mono text-[10px] text-[#FCD34D]">{activeAlertCount}</span>
+            )}
+          </button>
           <button
             type="button"
             onClick={handleNewChat}
@@ -3525,6 +3995,40 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
                       </div>
                     </div>
                     <MarkdownContent content={msg.content} />
+                    {msg.actions && msg.actions.length > 0 && (
+                      <div className="mt-2.5 pt-2 border-t border-[#2A2E39] flex flex-wrap gap-1.5">
+                        {msg.actions.map((act) => {
+                          const isAlert = act.kind === 'alert_created' || act.kind === 'alert_cancelled';
+                          const chipStyle =
+                            act.kind === 'alert_created'
+                              ? 'bg-[#F59E0B]/12 border-[#F59E0B]/40 text-[#FCD34D] hover:bg-[#F59E0B]/20'
+                              : act.kind === 'memory_saved'
+                              ? 'bg-[#2962FF]/12 border-[#2962FF]/40 text-[#93C5FD] hover:bg-[#2962FF]/20'
+                              : 'bg-[#2A2E39] border-[#363A45] text-[#B2B5BE] hover:text-[#F0F3FA]';
+                          return (
+                            <button
+                              key={act.id}
+                              type="button"
+                              onClick={() =>
+                                window.dispatchEvent(
+                                  new CustomEvent('maqsud:open-memory-alerts', {
+                                    detail: { tab: isAlert ? 'alerts' : 'memory' },
+                                  })
+                                )
+                              }
+                              className={`px-2 py-1 rounded-md border text-[11px] font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer ${chipStyle}`}
+                            >
+                              {isAlert ? (
+                                <Bell className="w-3 h-3 shrink-0" />
+                              ) : (
+                                <Brain className="w-3 h-3 shrink-0" />
+                              )}
+                              <span>{act.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

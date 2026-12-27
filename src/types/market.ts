@@ -754,6 +754,13 @@ export interface AiChatMessage {
   content: string;
   model?: string;
   timestamp: number;
+  actions?: Array<{
+    id: string;
+    kind: 'memory_saved' | 'memory_deleted' | 'alert_created' | 'alert_cancelled';
+    label: string;
+    detail?: string;
+    symbol?: string;
+  }>;
 }
 
 export interface AiLaunchRequest {

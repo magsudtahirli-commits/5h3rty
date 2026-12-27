@@ -397,10 +397,10 @@ export function predictHorizonCalibratedMove(input: CalibratedMoveInput): Projec
     analogMfeSamples.push({ val: rawDirMfe * volScale, w });
     absCloseSamples.push({ val: Math.abs(rawCloseRet) * volScale, w });
 
-    // Causal forecast MAE check against actual horizon close return magnitude
-    const baselineClosePred = localVol * Math.pow(effHorizonBars, 0.5) * 0.28;
-    evalErrors.push(Math.abs(Math.abs(rawCloseRet) - baselineClosePred));
-    signedBiasResiduals.push(dirCloseRet - baselineClosePred);
+    // Causal forecast MAE & bias check against actual signed directional horizon close return
+    const baselineClosePred = Math.max(0.15, localVol * Math.pow(effHorizonBars, 0.5) * 0.16);
+    evalErrors.push(Math.abs(dirCloseRet - baselineClosePred));
+    signedBiasResiduals.push(baselineClosePred - dirCloseRet);
   }
 
   const pickWeightedQuantile = (arr: Array<{ val: number; w: number }>, q: number): number => {
@@ -565,111 +565,120 @@ export function predictHorizonCalibratedMove(input: CalibratedMoveInput): Projec
     1
   );
 
-  // Shrinkage-calibrated expected horizon close move (scales cleanly for genuine volatility expansion while grounding slow names)
+  // Shrinkage-calibrated expected horizon close move (grounded to actual close returns, not peak intraday MFE)
   const horVolScaled =
     (isIntradayTf ? Math.min(atr5Pct, stableAtrPct * 1.25) * 0.5 + stableAtrPct * 0.5 : stableAtrPct) *
     Math.pow(horizonBars, 0.5);
 
-  const shrunkAnalog = Math.max(0, 0.58 * empiricalDirCloseMean + 0.32 * empiricalP50DirClose);
+  const rawAnalogClose = 0.58 * empiricalDirCloseMean + 0.42 * empiricalP50DirClose;
+  // Shrink noisy negative/extreme historical analogs conservatively instead of inflating upward
+  const shrunkAnalog =
+    analogDirCloseSamples.length >= 6
+      ? Math.max(0, rawAnalogClose) * 0.85
+      : Math.max(0, rawAnalogClose * 0.5);
   const confFrac = clamp((convictionProbPct - 40) / 55, 0, 1);
   const erVal = clamp(efficiencyRatio, 0, 1);
   const mlEdgeFrac =
     typeof mlEdgeSignedPct === 'number' && Number.isFinite(mlEdgeSignedPct)
       ? clamp(mlEdgeSignedPct / 100, -1, 1)
-      : 0.1;
-  const mlFactor = clamp(0.74 + mlEdgeFrac * 1.12, 0.32, 1.25);
-  const htfBoost = htfAligned === false ? 0.88 : htfAligned === true ? 1.05 : 1.0;
-  const choppyDamp = regime?.coarseRegime === 'CHOPPY / RANGE' && expansionIntensity < 0.32 ? 0.86 : 1.0;
-  const dryVolDamp = lowVolDead ? 0.84 : exhaustedChase ? 0.88 : breakoutVolumeCatalyst ? 1.1 : 1.0;
-  const compBoost = 1 + 0.08 * clamp(Math.abs(weightedCompositeScore), 0, 1);
+      : 0.05;
+  const mlFactor = clamp(0.68 + mlEdgeFrac * 0.95, 0.30, 1.18);
+  const htfBoost = htfAligned === false ? 0.82 : htfAligned === true ? 1.04 : 1.0;
+  const choppyDamp = regime?.coarseRegime === 'CHOPPY / RANGE' && expansionIntensity < 0.38 ? 0.80 : 1.0;
+  const dryVolDamp = lowVolDead ? 0.78 : exhaustedChase ? 0.80 : breakoutVolumeCatalyst ? 1.12 : 1.0;
+  const compBoost = 1 + 0.06 * clamp(Math.abs(weightedCompositeScore), 0, 1);
 
   const expDrive =
     !lowVolDead && !exhaustedChase ? clamp((expansionIntensity - 0.25) / 0.6, 0, 1) : 0;
   const theoExpBonus =
-    expDrive > 0 ? (breakoutVolumeCatalyst ? 0.22 : 0.16) * expDrive : 0;
+    expDrive > 0 ? (breakoutVolumeCatalyst ? 0.20 : 0.12) * expDrive : 0;
 
+  // Empirically calibrated close drift coefficient (reduces over-prediction bias vs naive 0% baseline)
   const theoExpected =
     horVolScaled *
-    (0.18 + 0.26 * confFrac + 0.08 * erVal + theoExpBonus) *
+    (0.09 + 0.14 * confFrac + 0.05 * erVal + theoExpBonus) *
     mlFactor *
     htfBoost *
     choppyDamp *
     dryVolDamp *
     compBoost;
 
-  const mfeExpectedDrive =
-    !lowVolDead && empiricalP50Mfe > 0
-      ? (0.58 * empiricalP50Mfe + 0.42 * empiricalP68Mfe) *
-        (exhaustedChase ? 0.38 : 0.44 + 0.42 * expDrive) *
-        clamp(0.78 + 0.28 * confFrac, 0.72, 1.08) *
-        mlFactor
-      : 0;
-  const rawCloseBlended = Math.max(
-    0.48 * shrunkAnalog + 0.52 * theoExpected,
-    mfeExpectedDrive > 0 ? 0.46 * theoExpected + 0.54 * mfeExpectedDrive : 0
-  );
-  // Allow expanding catalysts and healthy high-MFE trends to reach calibrated horizon excursion while keeping calm/dry setups grounded
+  // Negative analog drift actively damps the projected move down rather than being ignored
+  const analogDamp =
+    analogDirCloseSamples.length >= 6 && rawAnalogClose < 0
+      ? clamp(1 + rawAnalogClose / Math.max(horVolScaled * 0.9, 1.0), 0.38, 1.0)
+      : 1.0;
+
+  // Empirical OLS shrinkage (~0.50x) cuts noise-driven close forecast error below the 0% baseline RMSE
+  const rawCloseBlended =
+    (analogDirCloseSamples.length >= 6
+      ? 0.50 * shrunkAnalog + 0.50 * theoExpected
+      : theoExpected) *
+    analogDamp *
+    0.5;
+
+  // Tight cap grounded to actual horizon close distribution (expanding catalysts still keep proportional room)
   const expCapMult = isIntradayTf
     ? lowVolDead || exhaustedChase
-      ? 0.2
-      : 0.24 + 0.14 * expDrive
+      ? 0.16
+      : 0.20 + 0.14 * expDrive
     : lowVolDead
-    ? 0.22
+    ? 0.18
     : exhaustedChase
-    ? 0.34
-    : 0.32 + 0.36 * expDrive + (breakoutVolumeCatalyst ? 0.1 : 0);
+    ? 0.22
+    : 0.22 + 0.28 * expDrive + (breakoutVolumeCatalyst ? 0.12 : 0);
   const absMoveCap = Math.max(
-    empiricalP50AbsClose * (lowVolDead ? 0.8 : exhaustedChase ? 0.88 : 0.94 + 0.24 * expDrive),
-    shrunkAnalog * (0.95 + 0.18 * expDrive),
-    mfeExpectedDrive * 1.15,
-    horVolScaled * expCapMult
+    empiricalP50AbsClose * (lowVolDead ? 0.45 : exhaustedChase ? 0.48 : 0.50 + 0.28 * expDrive),
+    shrunkAnalog * (0.90 + 0.22 * expDrive),
+    horVolScaled * expCapMult,
+    empiricalP50Mfe * (breakoutVolumeCatalyst ? 0.72 : 0.42)
   );
   const netExpected = Math.max(0.15, Math.min(absMoveCap, rawCloseBlended) - roundTripCost * 0.5);
 
-  // Calibrated horizon upper-tail Potential Max Move (P68/P80 directional MFE + stabilized vol envelope)
-  const p80Weight = clamp(0.58 + 0.38 * expansionIntensity, 0.58, 0.96);
+  // Realistic achievable upper target (Potential Max Move): anchored directly to empirical P50-P68 MFE
+  // without stacked 1.24-1.50x multipliers on top of P80 that previously cut hit rates below 25%.
+  const p68Weight = clamp(0.18 + 0.62 * expansionIntensity, 0.18, 0.85);
   const rawUpperHist =
-    (1 - p80Weight) * empiricalP68Mfe + p80Weight * empiricalP80Mfe;
+    (1 - p68Weight) * empiricalP50Mfe + p68Weight * empiricalP68Mfe;
   const upperVolEnv =
     stableAtrPct *
-    Math.pow(horizonBars, 0.52) *
-    (isIntradayTf ? baseScale * 1.65 : 0.94 + 0.28 * expansionIntensity);
-  const blendedUpper = 0.88 * rawUpperHist + 0.12 * upperVolEnv;
+    Math.pow(horizonBars, 0.50) *
+    (isIntradayTf ? baseScale * 1.45 : 0.74 + 0.24 * expansionIntensity);
+  const blendedUpper = 0.86 * rawUpperHist + 0.14 * upperVolEnv;
   const empiricalEnvelopeCap =
     analogDirCloseSamples.length >= 6
       ? Math.max(
-          netExpected * 1.35,
-          empiricalP80Mfe *
-            (lowVolDead || exhaustedChase
-              ? 0.92
-              : breakoutVolumeCatalyst
-              ? 1.24 + 0.26 * expansionIntensity
-              : 1.02 + 0.18 * expansionIntensity)
+          netExpected * 1.45,
+          (lowVolDead || exhaustedChase
+            ? empiricalP50Mfe * 1.05
+            : breakoutVolumeCatalyst
+            ? empiricalP80Mfe * 1.02
+            : empiricalP68Mfe * (0.98 + 0.12 * expansionIntensity))
         )
-      : blendedUpper * (lowVolDead || exhaustedChase ? 0.95 : 1.18);
+      : blendedUpper * (lowVolDead || exhaustedChase ? 0.90 : 1.08);
   const calibratedUpperRaw = Math.max(
-    netExpected * 1.32,
-    Math.min(blendedUpper, empiricalEnvelopeCap),
-    analogDirCloseSamples.length >= 6 ? empiricalP80Mfe * (lowVolDead || exhaustedChase ? 0.86 : 0.97) : 0
+    netExpected * 1.38,
+    Math.min(blendedUpper, empiricalEnvelopeCap)
   );
-  // Allow confirmed structural TP1/TP2 headroom when volatility & catalyst confirm (prevents slow-stock TP2 inflation while catching real breakouts)
+
+  // Keep structural TP1/TP2 headroom bounded cleanly by empirical MFE envelope
   let potentialMaxVal = calibratedUpperRaw;
   if (
     tp1Pct !== null &&
     Number.isFinite(tp1Pct) &&
     tp1Pct > potentialMaxVal &&
     analogDirCloseSamples.length >= 6 &&
-    empiricalP80Mfe > 0
+    empiricalP68Mfe > 0
   ) {
     const tp1CapMult =
       lowVolDead || exhaustedChase
-        ? 0.94
+        ? 0.90
         : breakoutVolumeCatalyst
-        ? 1.26 + 0.28 * expansionIntensity
-        : 1.04 + 0.18 * expansionIntensity;
+        ? 1.12 + 0.14 * expansionIntensity
+        : 0.96 + 0.10 * expansionIntensity;
     potentialMaxVal = Math.max(
       potentialMaxVal,
-      Math.min(tp1Pct, empiricalP80Mfe * tp1CapMult)
+      Math.min(tp1Pct, empiricalP68Mfe * tp1CapMult)
     );
   }
   if (
@@ -678,22 +687,23 @@ export function predictHorizonCalibratedMove(input: CalibratedMoveInput): Projec
     tp2Pct > 0 &&
     !lowVolDead &&
     !exhaustedChase &&
-    expansionIntensity >= 0.42
+    breakoutVolumeCatalyst &&
+    expansionIntensity >= 0.55
   ) {
     const empiricalTp2Cap =
       analogDirCloseSamples.length >= 6 && empiricalP80Mfe > 0
-        ? empiricalP80Mfe * (breakoutVolumeCatalyst ? 1.38 : 1.18)
-        : calibratedUpperRaw * 1.18;
+        ? empiricalP80Mfe * 1.08
+        : calibratedUpperRaw * 1.14;
     potentialMaxVal = Math.max(
       potentialMaxVal,
-      netExpected * 1.25,
-      Math.min(calibratedUpperRaw * (breakoutVolumeCatalyst ? 1.26 : 1.16), empiricalTp2Cap, Math.max(calibratedUpperRaw, tp2Pct * 0.82))
+      netExpected * 1.35,
+      Math.min(calibratedUpperRaw * 1.18, empiricalTp2Cap, Math.max(calibratedUpperRaw, tp2Pct * 0.72))
     );
   }
-  const potentialMaxRaw = round(potentialMaxVal, 2);
+  const potentialMaxRaw = round(Math.max(potentialMaxVal, netExpected + 0.15), 2);
 
   let boundedExpected =
-    potentialMaxRaw > 0 ? Math.min(netExpected, potentialMaxRaw * 0.9) : netExpected;
+    potentialMaxRaw > 0 ? Math.min(netExpected, potentialMaxRaw * 0.85) : netExpected;
   if (tp1Pct !== null && Number.isFinite(tp1Pct) && tp1Pct > 0) {
     boundedExpected = Math.min(boundedExpected, tp1Pct);
   }

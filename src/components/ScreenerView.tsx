@@ -943,7 +943,7 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
               </div>
               <div
                 className="relative min-w-0"
-                title="Minimum projected % move"
+                title="Minimum AI estimated close % move"
               >
                 <input
                   type="text"
@@ -958,7 +958,7 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
               </div>
             </div>
             <span className="text-[9.5px] text-slate-500">
-              Filter setups by directional bias and optional minimum projected % move.
+              Filter setups where the AI&apos;s estimated close move meets or exceeds your Min Gain %.
             </span>
           </div>
 

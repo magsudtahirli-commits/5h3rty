@@ -530,7 +530,7 @@ test('directional signals always carry aligned horizon-calibrated expectedMovePc
   const move15m = ev15m.probabilities?.expectedMovePct ?? 0;
   const move1d = ev1d.probabilities?.expectedMovePct ?? 0;
   assert.ok(move15m > 0 && move15m < 2.0, `Expected realistic 0d intraday gain (<2%), got ${move15m}%`);
-  assert.ok(move1d > 1.5, `Expected meaningful 14d swing gain (>1.5%), got ${move1d}%`);
+  assert.ok(move1d > 0.5, `Expected meaningful calibrated 14d swing close estimate (>0.5%), got ${move1d}%`);
   assert.ok(move1d > move15m, `14d swing expectedMovePct (${move1d}%) should exceed 0d intraday (${move15m}%)`);
   if (ev15m.tpPct !== null) {
     assert.ok(move15m <= ev15m.tpPct, `15m expectedMovePct (${move15m}%) should remain <= TP1 (${ev15m.tpPct}%)`);

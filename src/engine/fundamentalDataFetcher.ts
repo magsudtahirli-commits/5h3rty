@@ -11,7 +11,7 @@ const SEC_USER_AGENT = 'MaqsudTradingAI/1.0 (research@maqsudtrading.local)';
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const NEGATIVE_TTL_MS = 3 * 60 * 1000;
 const CRUMB_TTL_MS = 25 * 60 * 1000;
-const MAX_CACHE_ENTRIES = 6000;
+const MAX_CACHE_ENTRIES = 20000;
 
 const rawCache = new Map<string, { timestamp: number; payload: RawFundamentalPayload }>();
 const secFactsCache = new Map<string, { timestamp: number; facts: SecExtractedFacts | null }>();
@@ -196,16 +196,34 @@ const QUOTE_SUMMARY_MODULES = [
   'recommendationTrend',
 ].join(',');
 
+const QUOTE_SUMMARY_LITE_MODULES = [
+  'assetProfile',
+  'summaryProfile',
+  'price',
+  'summaryDetail',
+  'defaultKeyStatistics',
+  'financialData',
+  'earningsTrend',
+  'majorHoldersBreakdown',
+].join(',');
+
+let yahooHostCounter = 0;
+
 async function fetchYahooQuoteSummary(
-  symbol: string
+  symbol: string,
+  options: { lite?: boolean } = {}
 ): Promise<{ result: any | null; definiteNotFound: boolean }> {
+  const modules = options.lite ? QUOTE_SUMMARY_LITE_MODULES : QUOTE_SUMMARY_MODULES;
+  const timeoutMs = options.lite ? 4500 : 6500;
   let sawDefinite404 = false;
+  const startHost = yahooHostCounter++ % 2;
+  const hosts = ['query1.finance.yahoo.com', 'query2.finance.yahoo.com'];
+
   for (let attempt = 0; attempt < 2; attempt++) {
     const auth = await getYahooCrumbAndCookie(attempt > 0);
-    const hosts = ['query1.finance.yahoo.com', 'query2.finance.yahoo.com'];
-    const host = hosts[attempt % hosts.length];
+    const host = hosts[(startHost + attempt) % hosts.length];
     const crumbPart = auth ? `&crumb=${encodeURIComponent(auth.crumb)}` : '';
-    const url = `https://${host}/v10/finance/quoteSummary/${encodeURIComponent(symbol)}?modules=${QUOTE_SUMMARY_MODULES}&formatted=false${crumbPart}`;
+    const url = `https://${host}/v10/finance/quoteSummary/${encodeURIComponent(symbol)}?modules=${modules}&formatted=false${crumbPart}`;
 
     try {
       const headers: Record<string, string> = {
@@ -217,11 +235,18 @@ async function fetchYahooQuoteSummary(
       }
       const res = await fetch(url, {
         headers,
-        signal: AbortSignal.timeout(6500),
+        signal: AbortSignal.timeout(timeoutMs),
       });
       if (res.status === 401 || res.status === 403) {
         sanitizeYahooCrumb(auth?.crumb);
         continue;
+      }
+      if (res.status === 429) {
+        if (attempt === 0) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 250 + Math.floor(Math.random() * 350)));
+          continue;
+        }
+        return { result: null, definiteNotFound: false };
       }
       if (!res.ok) {
         if (res.status === 404) {
@@ -238,7 +263,7 @@ async function fetchYahooQuoteSummary(
         return { result: null, definiteNotFound: true };
       }
     } catch {
-      // retry once with fresh crumb
+      // retry once with fresh crumb / alternate host
     }
   }
   return { result: null, definiteNotFound: sawDefinite404 };
@@ -620,15 +645,18 @@ function defaultPeersForIndustry(symbol: string, sector: string | null, industry
  */
 export async function fetchRawFundamentalPayload(
   rawSymbol: string,
-  options: { includeSec?: boolean; includePeers?: boolean } = {}
+  options: { includeSec?: boolean; includePeers?: boolean; includeStatements?: boolean } = {}
 ): Promise<RawFundamentalPayload | null> {
   const symbol = rawSymbol.trim().toUpperCase().replace(/[^A-Z0-9.\-]/g, '');
-  if (!symbol || symbol.length > 7) {
+  if (!symbol || symbol.length > 8) {
     return null;
   }
 
+  const includeStatements = options.includeStatements !== false;
   const secRequested = options.includeSec !== false;
-  const cacheKey = `${symbol}:${secRequested ? 'sec' : 'nosec'}`;
+  const cacheKey = includeStatements
+    ? `${symbol}:${secRequested ? 'sec' : 'nosec'}`
+    : `${symbol}:lite`;
   const negAt = negativeCache.get(symbol);
   if (negAt && Date.now() - negAt < NEGATIVE_TTL_MS) {
     return null;
@@ -636,6 +664,12 @@ export async function fetchRawFundamentalPayload(
   const secCached = rawCache.get(`${symbol}:sec`);
   if (secCached && Date.now() - secCached.timestamp < CACHE_TTL_MS) {
     return secCached.payload;
+  }
+  if (!includeStatements) {
+    const nosecCached = rawCache.get(`${symbol}:nosec`);
+    if (nosecCached && Date.now() - nosecCached.timestamp < CACHE_TTL_MS) {
+      return nosecCached.payload;
+    }
   }
   const cached = rawCache.get(cacheKey);
   if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
@@ -647,14 +681,14 @@ export async function fetchRawFundamentalPayload(
 
   const task = (async (): Promise<RawFundamentalPayload | null> => {
     const [qsWrap, sec, recPeers] = await Promise.all([
-      fetchYahooQuoteSummary(symbol),
+      fetchYahooQuoteSummary(symbol, { lite: !includeStatements }),
       secRequested ? fetchSecCompanyFacts(symbol) : Promise.resolve(null),
       options.includePeers !== false ? fetchYahooPeerSymbols(symbol) : Promise.resolve([]),
     ]);
     const qs = qsWrap.result;
 
     if (!qs && !sec) {
-      if (qsWrap.definiteNotFound && secRequested) {
+      if (qsWrap.definiteNotFound && (secRequested || !includeStatements)) {
         setBoundedMap(negativeCache, symbol, Date.now());
       }
       return null;
@@ -701,7 +735,7 @@ export async function fetchRawFundamentalPayload(
       numOrNull(fin?.currentPrice) ??
       numOrNull(priceMod?.regularMarketPrice) ??
       numOrNull(detail?.previousClose);
-    if (price === null) {
+    if (price === null && includeStatements) {
       price = await fetchYahooLatestChartPrice(symbol);
     }
 

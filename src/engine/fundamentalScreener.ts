@@ -14,7 +14,7 @@ import {
 } from './universe';
 
 const ANALYZED_CACHE_TTL_MS = 10 * 60 * 1000;
-const MAX_ANALYZED_CACHE_ENTRIES = 6000;
+const MAX_ANALYZED_CACHE_ENTRIES = 20000;
 const analyzedCache = new Map<string, { timestamp: number; result: FundamentalAnalysisResult }>();
 
 function setAnalyzedCache(key: string, value: { timestamp: number; result: FundamentalAnalysisResult }): void {
@@ -49,17 +49,26 @@ export const DEFAULT_FUNDAMENTAL_UNIVERSE: string[] = [
 
 export async function analyzeCompanyFundamentals(
   rawSymbol: string,
-  options: { includePeers?: boolean; includeSec?: boolean } = {}
+  options: { includePeers?: boolean; includeSec?: boolean; includeStatements?: boolean } = {}
 ): Promise<FundamentalAnalysisResult | null> {
   const symbol = rawSymbol.trim().toUpperCase();
   if (!symbol) return null;
 
   const includePeers = options.includePeers !== false;
   const includeSec = options.includeSec !== false;
-  const cacheKey = `${symbol}:${includePeers ? 'peers' : 'single'}:${includeSec ? 'sec' : 'nosec'}`;
+  const includeStatements = options.includeStatements !== false;
+  const cacheKey = includeStatements
+    ? `${symbol}:${includePeers ? 'peers' : 'single'}:${includeSec ? 'sec' : 'nosec'}`
+    : `${symbol}:single:lite`;
   const secFullCached = analyzedCache.get(`${symbol}:${includePeers ? 'peers' : 'single'}:sec`);
   if (secFullCached && Date.now() - secFullCached.timestamp < ANALYZED_CACHE_TTL_MS) {
     return secFullCached.result;
+  }
+  if (!includeStatements) {
+    const nosecFullCached = analyzedCache.get(`${symbol}:single:nosec`);
+    if (nosecFullCached && Date.now() - nosecFullCached.timestamp < ANALYZED_CACHE_TTL_MS) {
+      return nosecFullCached.result;
+    }
   }
   const cached = analyzedCache.get(cacheKey);
   if (cached && Date.now() - cached.timestamp < ANALYZED_CACHE_TTL_MS) {
@@ -69,6 +78,7 @@ export async function analyzeCompanyFundamentals(
   const raw = await fetchRawFundamentalPayload(symbol, {
     includeSec,
     includePeers,
+    includeStatements,
   });
   if (!raw) return null;
 
@@ -124,6 +134,7 @@ export function matchesMarketCapTier(marketCap: number | null, tier: MarketCapFi
 }
 
 export function isGoodStockCandidate(ev: FundamentalAnalysisResult): boolean {
+  if (ev.dataCompletenessPct < 15) return false;
   if (isBadStockCandidate(ev)) return false;
   const { raw, categories } = ev;
   const healthyCash = raw.freeCashFlowTTM === null || raw.freeCashFlowTTM >= 0;
@@ -147,6 +158,7 @@ export function isGoodStockCandidate(ev: FundamentalAnalysisResult): boolean {
 }
 
 export function isBadStockCandidate(ev: FundamentalAnalysisResult): boolean {
+  if (ev.dataCompletenessPct < 15) return false;
   const { raw, categories } = ev;
   if (ev.overallScore <= 46) return true;
   const weakFlags = [
@@ -404,19 +416,31 @@ export function selectFundamentalUniverseCandidates(
     }
   }
 
-  const useActiveFilter = Boolean(liveUniverse && liveUniverse.length > 0 && filters.universeScope !== 'benchmark');
+  const includeAllSecurities = Boolean(
+    filters.includeAllSecurities && filters.universeScope !== 'benchmark'
+  );
+  const useActiveFilter = Boolean(
+    !includeAllSecurities && liveUniverse && liveUniverse.length > 0 && filters.universeScope !== 'benchmark'
+  );
   const candidates: StockUniverseItem[] = [];
 
   for (const item of poolMap.values()) {
-    if (!isCorporateEquityCandidate(item)) continue;
-    if (
-      useActiveFilter &&
-      !DEFAULT_FUNDAMENTAL_SET.has(item.Symbol) &&
-      (item.Volume ?? 0) <= 0 &&
-      (item.Price ?? 0) <= 0 &&
-      (item.MarketCap ?? 0) <= 0
-    ) {
-      continue;
+    const sym = (item.Symbol || '').trim().toUpperCase();
+    if (!sym) continue;
+    if (includeAllSecurities) {
+      if (!/^[A-Z0-9.\-]{1,8}$/.test(sym)) continue;
+      if (sym.endsWith('-USD') || sym.endsWith('-USDT') || sym.endsWith('=X')) continue;
+    } else {
+      if (!isCorporateEquityCandidate(item)) continue;
+      if (
+        useActiveFilter &&
+        !DEFAULT_FUNDAMENTAL_SET.has(item.Symbol) &&
+        (item.Volume ?? 0) <= 0 &&
+        (item.Price ?? 0) <= 0 &&
+        (item.MarketCap ?? 0) <= 0
+      ) {
+        continue;
+      }
     }
 
     if (filters.industry && filters.industry.toUpperCase() !== 'ALL') {
@@ -524,14 +548,16 @@ export async function runFundamentalScreener(
   let totalMatches = 0;
   let cursor = startOffset;
   let lastEmitAt = 0;
-  const CONCURRENCY = Math.min(16, Math.max(1, total - startOffset));
+  const CONCURRENCY = isCustom || isBenchmarkOnly
+    ? Math.min(16, Math.max(1, total - startOffset))
+    : Math.min(24, Math.max(1, total - startOffset));
 
   // Initial universe count frame
   onProgress?.(startOffset, total, 0, [], universeLoad.source);
 
   const flushProgress = (force = false) => {
     const now = Date.now();
-    if (!force && pendingNewRows.length < 6 && now - lastEmitAt < 220) {
+    if (!force && pendingNewRows.length < 8 && now - lastEmitAt < 220) {
       return;
     }
     lastEmitAt = now;
@@ -549,32 +575,17 @@ export async function runFundamentalScreener(
       const idx = cursor++;
       const sym = candidates[idx];
       try {
-        let ev = await analyzeCompanyFundamentals(sym, {
+        const ev = await analyzeCompanyFundamentals(sym, {
           includePeers: false,
           includeSec: useDirectSec,
+          includeStatements: useDirectSec,
         });
-        // Enrich with SEC EDGAR XBRL when Yahoo failed, or when a matched/borderline candidate lacks SEC cashflow/history/dilution
-        if (!useDirectSec) {
-          const needsSecUpgrade =
-            !ev ||
-            ((ev.raw.freeCashFlowTTM === null ||
-              ev.raw.shareDilutionYoYPct === null ||
-              ev.raw.interestCoverage === null ||
-              ev.annualHistory.length < 3) &&
-              (matchesFundamentalFilters(ev, filters) ||
-                DEFAULT_FUNDAMENTAL_SET.has(sym) ||
-                (filters.qualityFilter === 'good' && ev.overallScore >= 48) ||
-                (filters.qualityFilter === 'bad' && ev.overallScore <= 72)));
-          if (needsSecUpgrade) {
-            const enriched = await analyzeCompanyFundamentals(sym, {
-              includePeers: false,
-              includeSec: true,
-            });
-            if (enriched) ev = enriched;
-          }
-        }
         completedCount++;
-        if (ev && matchesFundamentalFilters(ev, filters)) {
+        if (
+          ev &&
+          (filters.qualityFilter !== 'all' || ev.dataCompletenessPct >= 10) &&
+          matchesFundamentalFilters(ev, filters)
+        ) {
           const matchedRow = toScreenerRow(ev);
           rows.push(matchedRow);
           pendingNewRows.push(matchedRow);

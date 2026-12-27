@@ -20,6 +20,10 @@ import {
   runPreMarketNewsScreener,
   TickerSignalNewsResult,
 } from './src/engine/preMarketNews.ts';
+import {
+  matchNewsAlertItem,
+  matchSignalAlertTrigger,
+} from './src/engine/eventAlertMatcher.ts';
 import { combineTechnicalAndNewsSignal } from './src/engine/newsSignalEngine.ts';
 import { registerIntelligenceRoutes } from './server/intelligenceRoutes.ts';
 import {
@@ -1278,6 +1282,489 @@ async function startServer() {
     });
   });
 
+  // API Route: Fast live quote lookup for creating smart price alerts (auto ABOVE vs BELOW)
+  app.get('/api/alerts/quote', async (req, res) => {
+    try {
+      const rawSym = String(req.query.symbol || '').trim().toUpperCase().replace(/^\$/, '');
+      if (!rawSym || !/^[A-Z0-9.\-]{1,10}$/.test(rawSym)) {
+        return res.status(400).json({ error: 'Valid ticker symbol is required.' });
+      }
+      const parsedAsOf = parseAsOfInput(req.query.asOf, req.query.asOfTimezone);
+      if (parsedAsOf.error) {
+        return res.status(400).json({ error: parsedAsOf.error });
+      }
+      const symbol = normalizeSymbol(rawSym, 'stocks');
+      const sparkMap = await fetchLiveQuotesBatch([symbol], parsedAsOf.asOfMs).catch(
+        () => new Map()
+      );
+      const quote = sparkMap.get(symbol);
+      let price = quote && typeof quote.price === 'number' && quote.price > 0 ? quote.price : null;
+      let changePct =
+        quote && typeof quote.changePct === 'number' && Number.isFinite(quote.changePct)
+          ? quote.changePct
+          : null;
+
+      if (price == null) {
+        const candleRes = await withTimeout(
+          getMarketCandlesWithMeta(symbol, 'stocks', '15m', { asOfMs: parsedAsOf.asOfMs }).catch(
+            () => ({ candles: [] as OHLCV[], dataSource: 'live' as const })
+          ),
+          4500,
+          { candles: [] as OHLCV[], dataSource: 'live' as const }
+        );
+        const lastBar = candleRes.candles?.[candleRes.candles.length - 1];
+        if (lastBar && Number.isFinite(lastBar.close) && lastBar.close > 0) {
+          price = lastBar.close;
+        }
+      }
+
+      return res.json({ symbol, price, changePct });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to fetch live quote.' });
+    }
+  });
+
+  // API Route: Batch-check active price alerts against live prices and fire the app's own signal engine on hits
+  app.post('/api/alerts/check', async (req, res) => {
+    try {
+      const rawAlerts = Array.isArray(req.body?.alerts) ? req.body.alerts.slice(0, 40) : [];
+      if (rawAlerts.length === 0) {
+        return res.json({ results: [], checkedAt: Date.now() });
+      }
+      const parsedAsOf = parseAsOfInput(req.body?.asOf ?? req.body?.asOfMs, req.body?.asOfTimezone);
+      if (parsedAsOf.error) {
+        return res.status(400).json({ error: parsedAsOf.error });
+      }
+
+      type CleanAlertReq = {
+        id: string;
+        symbol: string;
+        kind: 'PRICE' | 'NEWS' | 'EARNINGS' | 'SIGNAL';
+        targetPrice: number;
+        condition: 'ABOVE' | 'BELOW' | 'CROSS_UP' | 'CROSS_DOWN' | 'TOUCH';
+        timeframe: Timeframe;
+        holdDays: number;
+        createdAt: number;
+        lastCheckedPrice: number | null;
+        newsSentiment?: 'ANY' | 'BULLISH' | 'BEARISH';
+        catalystFilter?:
+          | 'ALL'
+          | 'EARNINGS'
+          | 'GUIDANCE'
+          | 'FDA / CLINICAL'
+          | 'M&A / DEAL'
+          | 'ANALYST RATING'
+          | 'CONTRACT / PRODUCT'
+          | 'SEC FILING';
+        keyword?: string;
+        signalTrigger?: 'STRONG BUY' | 'ANY BUY' | 'ANY SELL' | 'STRONG SELL' | 'SIGNAL_CHANGE';
+        includeRecentNews?: boolean;
+        seenEventIds?: string[];
+        lastSignal?: EvaluationResult['signal'] | null;
+      };
+      const validTimeframes = new Set<Timeframe>(['1m', '5m', '15m', '30m', '1h', '4h', '1d']);
+      const validConditions = new Set(['ABOVE', 'BELOW', 'CROSS_UP', 'CROSS_DOWN', 'TOUCH']);
+      const validKinds = new Set(['PRICE', 'NEWS', 'EARNINGS', 'SIGNAL']);
+      const validSentiments = new Set(['ANY', 'BULLISH', 'BEARISH']);
+      const validCatalysts = new Set([
+        'ALL',
+        'EARNINGS',
+        'GUIDANCE',
+        'FDA / CLINICAL',
+        'M&A / DEAL',
+        'ANALYST RATING',
+        'CONTRACT / PRODUCT',
+        'SEC FILING',
+      ]);
+      const validSignalTriggers = new Set([
+        'STRONG BUY',
+        'ANY BUY',
+        'ANY SELL',
+        'STRONG SELL',
+        'SIGNAL_CHANGE',
+      ]);
+
+      const alerts: CleanAlertReq[] = [];
+      for (const a of rawAlerts) {
+        if (!a || typeof a !== 'object') continue;
+        const id = typeof a.id === 'string' ? a.id.trim().slice(0, 80) : '';
+        const sym = normalizeSymbol(String(a.symbol || '').trim().toUpperCase().replace(/^\$/, ''), 'stocks');
+        const kindRaw = String(a.kind || 'PRICE').toUpperCase();
+        const kind = (validKinds.has(kindRaw) ? kindRaw : 'PRICE') as CleanAlertReq['kind'];
+        const targetPrice = Number(a.targetPrice || 0);
+        if (!id || !sym || !/^[A-Z0-9.\-]{1,10}$/.test(sym)) continue;
+        if (kind === 'PRICE' && (!Number.isFinite(targetPrice) || targetPrice <= 0)) continue;
+
+        const condRaw = String(a.condition || 'TOUCH').toUpperCase();
+        const condition = (validConditions.has(condRaw) ? condRaw : 'TOUCH') as CleanAlertReq['condition'];
+        const tfRaw = String(a.timeframe || (kind === 'SIGNAL' ? '1d' : '15m')).toLowerCase() as Timeframe;
+        const timeframe: Timeframe = validTimeframes.has(tfRaw) ? tfRaw : '15m';
+        const holdNum = Number(a.holdDays);
+        const holdDays = Number.isFinite(holdNum) && holdNum >= 0 && holdNum <= 365 ? Math.round(holdNum) : 0;
+        const prevPriceNum = a.lastCheckedPrice != null ? Number(a.lastCheckedPrice) : NaN;
+        const lastCheckedPrice = Number.isFinite(prevPriceNum) && prevPriceNum > 0 ? prevPriceNum : null;
+        const createdAtNum = Number(a.createdAt);
+        const createdAt = Number.isFinite(createdAtNum) && createdAtNum > 0 ? createdAtNum : Date.now();
+        const sentRaw = String(a.newsSentiment || 'ANY').toUpperCase();
+        const newsSentiment = (validSentiments.has(sentRaw) ? sentRaw : 'ANY') as CleanAlertReq['newsSentiment'];
+        const catRaw = String(a.catalystFilter || 'ALL').toUpperCase();
+        const catalystFilter = (validCatalysts.has(catRaw) ? catRaw : 'ALL') as CleanAlertReq['catalystFilter'];
+        const keyword = typeof a.keyword === 'string' ? a.keyword.trim().slice(0, 64) : undefined;
+        const trigRaw = String(a.signalTrigger || 'STRONG BUY').toUpperCase();
+        const signalTrigger = (
+          validSignalTriggers.has(trigRaw) ? trigRaw : 'STRONG BUY'
+        ) as CleanAlertReq['signalTrigger'];
+        const includeRecentNews = Boolean(a.includeRecentNews);
+        const seenEventIds = Array.isArray(a.seenEventIds)
+          ? a.seenEventIds.filter((s: unknown) => typeof s === 'string').slice(-60)
+          : [];
+        const lastSignal =
+          typeof a.lastSignal === 'string' && a.lastSignal.trim()
+            ? (a.lastSignal.trim() as EvaluationResult['signal'])
+            : null;
+
+        alerts.push({
+          id,
+          symbol: sym,
+          kind,
+          targetPrice: kind === 'PRICE' ? targetPrice : 0,
+          condition,
+          timeframe,
+          holdDays,
+          createdAt,
+          lastCheckedPrice,
+          newsSentiment,
+          catalystFilter,
+          keyword,
+          signalTrigger,
+          includeRecentNews,
+          seenEventIds,
+          lastSignal,
+        });
+      }
+
+      if (alerts.length === 0) {
+        return res.json({ results: [], checkedAt: Date.now() });
+      }
+
+      const uniqueSymbols = Array.from(new Set(alerts.map((a) => a.symbol)));
+      const quoteMap = new Map<string, { price: number | null; changePct: number | null }>();
+      for (let i = 0; i < uniqueSymbols.length; i += 20) {
+        const chunk = uniqueSymbols.slice(i, i + 20);
+        const batch = await fetchLiveQuotesBatch(chunk, parsedAsOf.asOfMs).catch(() => new Map());
+        for (const [sym, q] of batch.entries()) {
+          quoteMap.set(sym, {
+            price: q && typeof q.price === 'number' && q.price > 0 ? q.price : null,
+            changePct: q && typeof q.changePct === 'number' && Number.isFinite(q.changePct) ? q.changePct : null,
+          });
+        }
+      }
+
+      // Fallback candle lookup for any symbol missing a spark quote
+      const missingSyms = uniqueSymbols.filter((s) => !quoteMap.get(s)?.price).slice(0, 6);
+      await Promise.all(
+        missingSyms.map(async (sym) => {
+          const candleRes = await withTimeout(
+            getMarketCandlesWithMeta(sym, 'stocks', '15m', { asOfMs: parsedAsOf.asOfMs }).catch(
+              () => ({ candles: [] as OHLCV[], dataSource: 'live' as const })
+            ),
+            4500,
+            { candles: [] as OHLCV[], dataSource: 'live' as const }
+          );
+          const lastBar = candleRes.candles?.[candleRes.candles.length - 1];
+          if (lastBar && Number.isFinite(lastBar.close) && lastBar.close > 0) {
+            quoteMap.set(sym, { price: lastBar.close, changePct: null });
+          }
+        })
+      );
+
+      // Deduplicated news fetch cache per symbol/lookback across this check cycle
+      const newsBatchCache = new Map<string, Awaited<ReturnType<typeof fetchTickerNewsForSignal>>['items']>();
+      const loadNewsItems = async (symbol: string, lookbackHours: number) => {
+        const key = `${symbol}:${lookbackHours}`;
+        if (newsBatchCache.has(key)) return newsBatchCache.get(key)!;
+        const meta = findUniverseItem(symbol);
+        const resNews = await withTimeout(
+          fetchTickerNewsForSignal(symbol, lookbackHours, meta?.Name).catch(() => ({ items: [] })),
+          7000,
+          { items: [] }
+        );
+        newsBatchCache.set(key, resNews.items);
+        return resNews.items;
+      };
+
+      const toSignalSnapshot = (evaluation: EvaluationResult | null, fallbackHold: number, now: number) =>
+        evaluation
+          ? {
+              signal: evaluation.signal,
+              score: evaluation.score,
+              confidence: evaluation.confidence,
+              grade: evaluation.grade,
+              price: evaluation.price,
+              timeframe: evaluation.timeframe,
+              holdDays: evaluation.holdDays ?? fallbackHold,
+              tradeStyle: evaluation.tradeStyle,
+              entryZone: evaluation.entryZone,
+              stopLoss: evaluation.stopLoss ?? null,
+              takeProfit: evaluation.takeProfit ?? null,
+              takeProfit2: evaluation.takeProfit2 ?? null,
+              reasons: Array.isArray(evaluation.reasons) ? evaluation.reasons.slice(0, 4) : [],
+              warnings: Array.isArray(evaluation.warnings) ? evaluation.warnings.slice(0, 3) : [],
+              evaluatedAt: now,
+            }
+          : null;
+
+      const results: Array<Record<string, unknown>> = [];
+      let evalBudget = 5; // Avoid overwhelming upstream if many alerts fire at once
+
+      for (const alert of alerts) {
+        const q = quoteMap.get(alert.symbol);
+        const currentPrice = q?.price ?? null;
+        const now = Date.now();
+
+        // 1. NEWS & EARNINGS (QUARTERLY REPORTS) ALERTS
+        if (alert.kind === 'NEWS' || alert.kind === 'EARNINGS') {
+          const lookbackHours =
+            alert.kind === 'EARNINGS'
+              ? alert.includeRecentNews
+                ? 336
+                : 96
+              : alert.includeRecentNews
+              ? 72
+              : 48;
+          const items = await loadNewsItems(alert.symbol, lookbackHours);
+          const { match, seedIds, eventKey } = matchNewsAlertItem(items, {
+            kind: alert.kind,
+            newsSentiment: alert.newsSentiment,
+            catalystFilter: alert.catalystFilter,
+            keyword: alert.keyword,
+            includeRecentNews: alert.includeRecentNews,
+            createdAt: alert.createdAt,
+            seenEventIds: alert.seenEventIds,
+          });
+
+          if (!match) {
+            results.push({
+              id: alert.id,
+              symbol: alert.symbol,
+              kind: alert.kind,
+              currentPrice,
+              changePct: q?.changePct ?? null,
+              triggered: false,
+              seenEventIds: seedIds,
+            });
+            continue;
+          }
+
+          let evaluation: EvaluationResult | null = null;
+          if (evalBudget > 0) {
+            evalBudget--;
+            evaluation = await withTimeout(
+              evaluateAssetCached(
+                alert.symbol,
+                'stocks',
+                alert.holdDays > 0 ? alert.holdDays : undefined,
+                alert.timeframe,
+                undefined,
+                parsedAsOf.asOfMs,
+                parsedAsOf.asOfTimezone
+              ).catch(() => null),
+              10000,
+              null
+            );
+          }
+
+          results.push({
+            id: alert.id,
+            symbol: alert.symbol,
+            kind: alert.kind,
+            currentPrice: currentPrice ?? evaluation?.price ?? null,
+            changePct: q?.changePct ?? null,
+            triggered: true,
+            triggeredPrice: currentPrice ?? evaluation?.price ?? null,
+            triggeredAt: now,
+            evaluation,
+            signalSnapshot: toSignalSnapshot(evaluation, alert.holdDays, now),
+            seenEventIds: eventKey ? Array.from(new Set([...seedIds, eventKey])) : seedIds,
+            triggeredEvent: {
+              kind: alert.kind,
+              title: match.title,
+              summary: match.summary?.slice(0, 220) || undefined,
+              sentiment: match.sentiment,
+              catalystType: match.catalystType,
+              publisher: match.publisher,
+              sourceFeed: match.sourceFeed,
+              link: match.link,
+              publishedAt: match.publishedMs,
+              eventId: eventKey || match.id,
+            },
+          });
+          continue;
+        }
+
+        // 2. LIVE AI SIGNAL ALERTS
+        if (alert.kind === 'SIGNAL') {
+          if (evalBudget <= 0) {
+            results.push({
+              id: alert.id,
+              symbol: alert.symbol,
+              kind: 'SIGNAL',
+              currentPrice,
+              changePct: q?.changePct ?? null,
+              triggered: false,
+            });
+            continue;
+          }
+          evalBudget--;
+          const evaluation = await withTimeout(
+            evaluateAssetCached(
+              alert.symbol,
+              'stocks',
+              alert.holdDays > 0 ? alert.holdDays : undefined,
+              alert.timeframe,
+              undefined,
+              parsedAsOf.asOfMs,
+              parsedAsOf.asOfTimezone
+            ).catch(() => null),
+            12000,
+            null
+          );
+          if (!evaluation) {
+            results.push({
+              id: alert.id,
+              symbol: alert.symbol,
+              kind: 'SIGNAL',
+              currentPrice,
+              changePct: q?.changePct ?? null,
+              triggered: false,
+              error: 'Live signal unavailable',
+            });
+            continue;
+          }
+
+          const triggerType = alert.signalTrigger || 'STRONG BUY';
+          const triggered = matchSignalAlertTrigger(
+            evaluation.signal,
+            triggerType,
+            alert.lastSignal
+          );
+
+          results.push({
+            id: alert.id,
+            symbol: alert.symbol,
+            kind: 'SIGNAL',
+            currentPrice: currentPrice ?? evaluation.price,
+            changePct: q?.changePct ?? null,
+            triggered,
+            triggeredPrice: triggered ? currentPrice ?? evaluation.price : undefined,
+            triggeredAt: triggered ? now : undefined,
+            lastSignal: evaluation.signal,
+            evaluation: triggered ? evaluation : null,
+            signalSnapshot: triggered ? toSignalSnapshot(evaluation, alert.holdDays, now) : null,
+            triggeredEvent: triggered
+              ? {
+                  kind: 'SIGNAL',
+                  title:
+                    triggerType === 'SIGNAL_CHANGE'
+                      ? `${alert.symbol} flipped to ${evaluation.signal}`
+                      : `${alert.symbol} hit ${evaluation.signal} (${alert.timeframe})`,
+                  summary: evaluation.reasons?.slice(0, 2).join(' · ') || undefined,
+                  sentiment: evaluation.signal.includes('BUY')
+                    ? 'BULLISH'
+                    : evaluation.signal.includes('SELL')
+                    ? 'BEARISH'
+                    : 'NEUTRAL',
+                  catalystType: `${evaluation.confidence}% CONF · ${alert.timeframe.toUpperCase()}`,
+                  publishedAt: now,
+                }
+              : null,
+          });
+          continue;
+        }
+
+        // 3. PRICE ALERTS (unchanged)
+        if (currentPrice == null || !Number.isFinite(currentPrice) || currentPrice <= 0) {
+          results.push({
+            id: alert.id,
+            symbol: alert.symbol,
+            kind: 'PRICE',
+            currentPrice: null,
+            changePct: null,
+            triggered: false,
+            error: 'Live quote unavailable',
+          });
+          continue;
+        }
+
+        const prev = alert.lastCheckedPrice;
+        const target = alert.targetPrice;
+        let triggered = false;
+        if (alert.condition === 'ABOVE') {
+          triggered = currentPrice >= target;
+        } else if (alert.condition === 'BELOW') {
+          triggered = currentPrice <= target;
+        } else if (alert.condition === 'CROSS_UP') {
+          triggered = prev != null ? prev < target && currentPrice >= target : currentPrice >= target;
+        } else if (alert.condition === 'CROSS_DOWN') {
+          triggered = prev != null ? prev > target && currentPrice <= target : currentPrice <= target;
+        } else {
+          const crossed =
+            prev != null &&
+            ((prev < target && currentPrice >= target) || (prev > target && currentPrice <= target));
+          const nearTouch = Math.abs(currentPrice - target) / target <= 0.0015;
+          triggered = crossed || nearTouch;
+        }
+
+        if (!triggered) {
+          results.push({
+            id: alert.id,
+            symbol: alert.symbol,
+            kind: 'PRICE',
+            currentPrice,
+            changePct: q?.changePct ?? null,
+            triggered: false,
+          });
+          continue;
+        }
+
+        let evaluation: EvaluationResult | null = null;
+        if (evalBudget > 0) {
+          evalBudget--;
+          evaluation = await withTimeout(
+            evaluateAssetCached(
+              alert.symbol,
+              'stocks',
+              alert.holdDays > 0 ? alert.holdDays : undefined,
+              alert.timeframe,
+              undefined,
+              parsedAsOf.asOfMs,
+              parsedAsOf.asOfTimezone
+            ).catch(() => null),
+            12000,
+            null
+          );
+        }
+
+        results.push({
+          id: alert.id,
+          symbol: alert.symbol,
+          kind: 'PRICE',
+          currentPrice,
+          changePct: q?.changePct ?? null,
+          triggered: true,
+          triggeredPrice: currentPrice,
+          triggeredAt: now,
+          evaluation,
+          signalSnapshot: toSignalSnapshot(evaluation, alert.holdDays, now),
+        });
+      }
+
+      return res.json({ results, checkedAt: Date.now() });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to check alerts.' });
+    }
+  });
+
   app.get('/api/market/overview', async (req, res) => {
     try {
       const parsedAsOf = parseAsOfInput(req.query.asOf, req.query.asOfTimezone);
@@ -2379,6 +2866,50 @@ async function startServer() {
       .slice(0, 10)
       .map((s) => `${s.name} (${s.count})`)
       .join(', ');
+    const rawMemoryList = Array.isArray(req.body?.aiMemory) ? req.body.aiMemory.slice(0, 50) : [];
+    const memoryLines = rawMemoryList
+      .filter((m: any) => m && typeof m.text === 'string' && m.text.trim())
+      .map((m: any) => {
+        const cat = String(m.category || 'note').slice(0, 20);
+        const symTag = typeof m.symbol === 'string' && m.symbol.trim() ? ` [${m.symbol.trim().toUpperCase().slice(0, 10)}]` : '';
+        const text = String(m.text).trim().replace(/\s+/g, ' ').slice(0, 320);
+        return `- (${cat}${symTag}) ${text}`;
+      });
+    const aiMemoryBlock = memoryLines.length
+      ? `Saved User Memory (ALWAYS remember and apply these facts, preferences, rules, and positions naturally):\n${memoryLines.join('\n')}`
+      : '';
+
+    const rawAlertsList = Array.isArray(req.body?.priceAlerts) ? req.body.priceAlerts.slice(0, 40) : [];
+    const alertLines = rawAlertsList
+      .filter((a: any) => a && typeof a.symbol === 'string' && Number.isFinite(Number(a.targetPrice)))
+      .map((a: any) => {
+        const sym = String(a.symbol).trim().toUpperCase().slice(0, 10);
+        const target = Number(a.targetPrice).toFixed(Number(a.targetPrice) < 1 ? 4 : 2);
+        const cond = String(a.condition || 'TOUCH').toUpperCase();
+        const status = String(a.status || 'ACTIVE').toUpperCase();
+        const tf = String(a.timeframe || '15m');
+        const note = typeof a.note === 'string' && a.note.trim() ? ` — ${a.note.trim().slice(0, 120)}` : '';
+        const last = Number.isFinite(Number(a.lastCheckedPrice)) && Number(a.lastCheckedPrice) > 0
+          ? ` (last $${Number(a.lastCheckedPrice).toFixed(Number(a.lastCheckedPrice) < 1 ? 4 : 2)})`
+          : '';
+        const trigSig =
+          status === 'TRIGGERED' && a.triggeredSignal?.signal
+            ? ` | TRIGGERED signal: ${a.triggeredSignal.signal} (${a.triggeredSignal.confidence}% conf, score ${a.triggeredSignal.score})`
+            : '';
+        return `- [${status}] ${sym} ${cond} $${target} (${tf})${last}${trigSig}${note}`;
+      });
+    const priceAlertsBlock = alertLines.length
+      ? `User Price Alerts (live monitored by the app — when hit, the app runs its signal engine and fires an alert signal):\n${alertLines.join('\n')}`
+      : '';
+
+    const memoryAndAlertsRule =
+      '17. Memory & Live Price Alert Actions (CRITICAL): You have persistent user memory and live price alerts built into the app. When the user tells you to remember a preference, trading rule, position, or note (or asks you to forget one), OR asks you to set/create/cancel a price alert (e.g. "alert me when NVDA hits $140", "notify me if AAPL drops below 220", "cancel my NVDA alert"), confirm it warmly in plain English AND append the exact hidden action tag(s) at the very end of your reply (the app strips these tags before displaying them):\n' +
+      '  - To save a memory: [[MEMORY_SAVE: category="preference|rule|position|watchlist|fact|note" symbol="OPTIONAL_TICKER" text="concise fact to remember"]]\n' +
+      '  - To forget a memory: [[MEMORY_DELETE: match="keyword or ticker"]]\n' +
+      '  - To create a price alert (when hit, the app checks live price and automatically sends the official app signal): [[ALERT_CREATE: symbol="NVDA" target="140.00" condition="ABOVE|BELOW|TOUCH" timeframe="15m|1h|4h|1d" holdDays="0|1|5|14" note="optional short reason"]]\n' +
+      '  - To cancel an active alert: [[ALERT_CANCEL: symbol="NVDA" target="140.00"]] (omit target to cancel all active alerts for that symbol)\n' +
+      '  Only emit these tags when the user genuinely wants to save/forget something or create/cancel an alert. Do NOT invent tags for casual stock questions. Use exact tickers and numbers.';
+
     const systemPromptParts = [
       asOfBlock ? asOfBlock.trim() : `Current Live Time: ${currentEt.etLabel} (US Market Session: ${currentEt.marketSession})`,
       'You are Maqsud AI, a helpful, intelligent, general-purpose AI assistant (like ChatGPT) equipped with live real-time market data, complete US stock market coverage, live gainers/losers/actives, and real-time financial/world news feeds.',
@@ -2401,6 +2932,9 @@ async function startServer() {
       '14. App Chart & Live Daytrade Chart Source of Truth: When "App Open Charts", "Recent App Signal Log", or "Live Daytrade Intraday Chart Feed" are attached below, those numbers (`signal`, `score`, `confidence`, `grade`, `last10Candles`, `latestIndicators`, `macdCrossover`, `signalTally`, `vp`, `fib`, `mtf`, `entryZone`, `stopLoss`, `takeProfit`) come straight from the app\'s own live Analyzer charts, signal log, and real intraday candles (1m/5m/15m/30m/1h). Always state clearly which chart timeframe and holding horizon you\'re reading (for example "on the 15-minute daytrade chart" or "on the 5-day 4-hour setup"), use those exact entry, stop, target, VWAP, and last-candle levels so your answer matches the chart on screen 1-to-1, and when both a daytrade chart and a daily swing chart are present, point out if they agree or disagree.',
       '15. MACD Pre-Crossover Reaction Rule: Always check `latestIndicators.macdCrossover` (and `macdCrossover` inside the daytrade feed). If status is `BULLISH_CROSS_IMMINENT` or `BULLISH_CROSS_BUILDING`, proactively tell the user the MACD is curling up and getting ready for a bullish crossover (mentioning roughly how many bars away it looks and how the histogram is narrowing), and remind them it\'s an early heads-up until the cross confirms. If status is `BEARISH_CROSS_IMMINENT` or `BEARISH_CROSS_BUILDING`, warn them BEFORE the cross hits that upward momentum is cooling and MACD is getting ready to cross bearish—suggest tightening stops or waiting for confirmation. If `BULLISH_CROSS_JUST_FIRED` or `BEARISH_CROSS_JUST_FIRED`, call out the fresh cross clearly.',
       '16. Exact Bullish / Bearish / Neutral Indicator Count Rule (CRITICAL): Whenever counting, listing, or summarizing bullish, bearish, or neutral indicators, copy `signalTally` VERBATIM—report the exact `bullishCount`, `bearishCount`, `neutralCount`, `totalSignals`, and `winner`, and list EVERY exact entry from `bullishSignals`, `bearishSignals`, and `neutralSignals` without dropping, renaming, adding, or guessing a single item. NEVER recount indicators from scratch, NEVER include `newsSignal` headlines or `latestCandleAction` inside the indicator count, and NEVER confuse the 4-pillar `framework` alignment (`bullAlignedCount`/`bearAlignedCount` out of 4) with the full `signalTally` count. Mention news catalysts separately after the technical tally. Verify your lists have exactly `bullishCount` bullish items, `bearishCount` bearish items, and `neutralCount` neutral items before replying.',
+      memoryAndAlertsRule,
+      aiMemoryBlock ? `\n${aiMemoryBlock}` : '',
+      priceAlertsBlock ? `\n${priceAlertsBlock}` : '',
       compactTelemetryText ? `\nAttached Signal Telemetry (${effectiveTimeframe} ${effectiveTradeStyle}, ${holdDays}d hold, origin=${signalOrigin}):\n${compactTelemetryText}` : '',
       daytradeFeedText ? `\nLive Daytrade Intraday Chart Feed (from app engine, real intraday candles):\n${daytradeFeedText}` : '',
       appChartsText ? `\nApp Open Charts (live data directly from your open Analyzer tabs):\n${appChartsText}` : '',
@@ -2861,7 +3395,7 @@ async function startServer() {
         : 'audio/webm';
 
       const domainHint =
-        'Domain context: US stock market trading, technical analysis, and financial news. Common terms and tickers include AAPL, NVDA, TSLA, MSFT, AMZN, META, GOOGL, AMD, PLTR, CRWV, IONQ, SPY, QQQ, RSI, MACD, EMA, SMA, VWAP, ATR, ADX, P/E, EPS, Fibonacci, Strong Buy, Strong Sell, screener, analyzer, stop loss, take profit, projected gain, min gain, hold days, market cap, earnings.' +
+        'Domain context: US stock market trading, technical analysis, and financial news. Common terms and tickers include AAPL, NVDA, TSLA, MSFT, AMZN, META, GOOGL, AMD, PLTR, CRWV, IONQ, SMCI, MSTR, SOUN, RGTI, QBTS, COIN, HOOD, SOFI, SPY, QQQ, RSI, MACD, EMA, SMA, VWAP, ATR, ADX, P/E, EPS, Fibonacci, Strong Buy, Strong Sell, crossover, bullish, bearish, breakout, pullback, screener, analyzer, stop loss, take profit, projected gain, min gain, 5-day, 14-day, 15-minute, 4-hour, hold days, market cap, earnings.' +
         (rawHint ? ` Currently open stock context: ${rawHint}.` : '');
 
       const interaction: any = await audioAi.interactions.create({
@@ -3282,6 +3816,14 @@ async function startServer() {
     const maxAnalyze = rawMaxAnalyze !== null && rawMaxAnalyze > 0 ? Math.round(rawMaxAnalyze) : undefined;
     const startOffset = body?.startOffset ? Math.max(0, Math.floor(Number(body.startOffset) || 0)) : undefined;
 
+    const universeScope = body?.universeScope === 'benchmark' ? 'benchmark' : 'whole_market';
+    const includeAllSecurities =
+      universeScope === 'benchmark'
+        ? false
+        : body?.includeAllSecurities === undefined
+        ? true
+        : Boolean(body.includeAllSecurities);
+
     return {
       qualityFilter,
       marketCap,
@@ -3297,7 +3839,8 @@ async function startServer() {
       minRoicPct: numOrNullField(body?.minRoicPct),
       maxDebtToEbitda: numOrNullField(body?.maxDebtToEbitda),
       sortBy,
-      universeScope: body?.universeScope === 'benchmark' ? 'benchmark' : 'whole_market',
+      universeScope,
+      includeAllSecurities,
       customTickers,
       maxAnalyze,
       startOffset,

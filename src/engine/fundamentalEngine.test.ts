@@ -345,4 +345,39 @@ test('selectFundamentalUniverseCandidates scans whole market beyond 36 stocks, e
   assert.ok(healthcareOnly.includes('EQ1'));
   assert.equal(healthcareOnly.includes('EQ0'), false); // Technology excluded
   assert.equal(healthcareOnly.includes('AAPL'), false); // Mega-cap excluded when mid-cap selected
+
+  // With includeAllSecurities: true, ALL valid US securities (including unpriced equities & ETFs) are scanned
+  const allSecurities = selectFundamentalUniverseCandidates(
+    { ...baseFilters, includeAllSecurities: true },
+    syntheticLive
+  );
+  assert.equal(allSecurities.includes('SPY'), true);
+  assert.equal(allSecurities.includes('QQQ'), true);
+  assert.equal(allSecurities.includes('SHELL'), true);
+  assert.equal(allSecurities.includes('EQ0') && allSecurities.includes('EQ119'), true);
+
+  // Sparse shells/ETFs with <15% metric completeness must not pollute Good or Bad stock lists
+  const emptyShell = evaluateFundamentals(
+    makeBaseRaw({
+      symbol: 'EMPTY',
+      roePct: null, roaPct: null, roicPct: null,
+      grossMarginPct: null, operatingMarginPct: null, netMarginPct: null, ebitdaMarginPct: null,
+      revenueGrowthYoYPct: null, revenueCagr5YPct: null, epsGrowthYoYPct: null, epsCagr5YPct: null,
+      forwardEpsGrowthPct: null, fcfGrowthYoYPct: null, earningsSurpriseAvgPct: null,
+      earningsBeatCount: null, earningsTotalQuarters: null,
+      debtToEquity: null, debtToEbitda: null, currentRatio: null, quickRatio: null,
+      interestCoverage: null, freeCashFlowTTM: null, fcfMarginPct: null,
+      totalCash: null, totalDebt: null, netCash: null, operatingCashFlowTTM: null,
+      netIncomeTTM: null, ebitdaTTM: null, trailingEps: null, forwardEps: null,
+      peRatio: null, forwardPe: null, pegRatio: null, priceToSales: null, priceToBook: null,
+      evToEbitda: null, evToFcf: null, dividendYieldPct: null,
+      insiderOwnershipPct: null, institutionalOwnershipPct: null,
+      netInsiderShares6M: null, insiderBuyTxCount6M: null, insiderSellTxCount6M: null,
+      shareDilutionYoYPct: null, annualHistory: [], quarterlyHistory: [],
+    })
+  );
+  assert.ok(emptyShell.dataCompletenessPct < 15);
+  assert.equal(isGoodStockCandidate(emptyShell), false);
+  assert.equal(isBadStockCandidate(emptyShell), false);
 });
+

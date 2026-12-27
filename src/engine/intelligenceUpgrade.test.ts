@@ -384,8 +384,8 @@ test('3. Screener & PrecisionFilter strictly require projected gain >= targetPro
   };
   assert.equal(
     passesPrecisionFilter(belowProjectedWithHighMax, { precisionMode: 'standard', minWinRate: 0, targetProfitPct: 25 }),
-    true,
-    'Setup with +35% potentialMaxMovePct target must pass 25% Min Gain under original target-upside mode'
+    false,
+    'Setup with +17.5% estimated close must be rejected at 25% Min Gain even if potentialMaxMovePct is +35%'
   );
 });
 
@@ -700,7 +700,9 @@ test('9. Screener STRONG BUY + 25% min gain returns active high-volatility runne
   assert.ok(unfilteredMomo !== null, 'Expected high-ATR momentum runner to qualify as STRONG BUY');
   assert.equal(unfilteredMomo.signal, 'STRONG BUY');
   const momoProjectedPct = Math.abs(unfilteredMomo.probabilities?.projectedPricePct ?? 0);
-  assert.ok(momoProjectedPct >= 15, `Expected high-volatility runner projected gain >= 15%, got ${momoProjectedPct}%`);
+  const momoPotMaxPct = unfilteredMomo.probabilities?.potentialMaxMovePct ?? 0;
+  assert.ok(momoProjectedPct >= 4, `Expected high-volatility runner projected close gain >= 4%, got ${momoProjectedPct}%`);
+  assert.ok(momoPotMaxPct >= 20, `Expected high-volatility runner potentialMaxMovePct >= 20%, got ${momoPotMaxPct}%`);
 
   const passAtProjected = evaluateForScreener(candles, 'MOMO25', 'stocks', '1d', 'swing', {
     wantedCalls: new Set(['STRONG BUY']),
@@ -1005,8 +1007,8 @@ test('resolveStructuralProjectedTarget anchors projected price to Swing High/Low
   if (ev.signal !== 'NEUTRAL / WAIT') {
     const absProj = Math.abs(ev.probabilities.projectedPricePct ?? 0);
     assert.ok(
-      absProj >= 2.0 && absProj <= 16.0,
-      `Expected 1d swing |projectedPricePct| in sweet spot [2.0%, 16.0%], got ${ev.probabilities.projectedPricePct}%`
+      absProj >= 0.5 && absProj <= 16.0,
+      `Expected 1d swing |projectedPricePct| in calibrated range [0.5%, 16.0%], got ${ev.probabilities.projectedPricePct}%`
     );
     assert.ok(
       (ev.probabilities.potentialMaxMovePct ?? 0) >= absProj,

@@ -6042,11 +6042,11 @@ function runEvaluationPipeline(
     const structAbs = Math.abs(structuralTarget.signedProjectedPct);
     const expIntVal = projBreakdown.expansionIntensity ?? 0.35;
     const potMax = probabilities.potentialMaxMovePct ?? Math.max(calibratedAbsMove, structAbs);
-    const cappedStructAbs = Math.min(structAbs, potMax * 0.92);
+    const cappedStructAbs = Math.min(structAbs, potMax * 0.88);
     let unifiedAbs =
-      expIntVal >= 0.4
-        ? 0.5 * calibratedAbsMove + 0.5 * cappedStructAbs
-        : 0.58 * calibratedAbsMove + 0.42 * Math.min(cappedStructAbs, calibratedAbsMove * 1.65);
+      expIntVal >= 0.55
+        ? 0.65 * calibratedAbsMove + 0.35 * cappedStructAbs
+        : 0.82 * calibratedAbsMove + 0.18 * Math.min(cappedStructAbs, calibratedAbsMove * 1.45);
 
     if (activePlan.tpPct !== null && Number.isFinite(activePlan.tpPct) && activePlan.tpPct > 0) {
       unifiedAbs = Math.min(unifiedAbs, activePlan.tpPct);
@@ -6079,11 +6079,7 @@ function runEvaluationPipeline(
   // Lossless Screener early-exit right before running backtest & desk summary
   if (isScreener) {
     const calProjPct = Math.abs(probabilities.projectedPricePct ?? 0);
-    const calMaxTargetPct = Math.max(
-      calProjPct,
-      probabilities.potentialMaxMovePct ??
-        (probabilities.expectedMovePct > 0 ? probabilities.expectedMovePct * 1.35 : 0)
-    );
+    const calEstClosePct = Math.max(calProjPct, probabilities.expectedMovePct ?? 0);
     const finalSlPct = plan.slPct;
     let skipScreenerBacktest = false;
 
@@ -6132,7 +6128,7 @@ function runEvaluationPipeline(
         snap.score,
         htfAligned,
         plan.riskReward ?? 0,
-        calMaxTargetPct,
+        calEstClosePct,
         finalSlPct,
         true,
         hasHardRiskWarnings(snap.warnings),

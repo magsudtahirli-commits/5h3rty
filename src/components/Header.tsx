@@ -11,6 +11,8 @@ import {
   Sparkles,
   ChevronLeft,
   ChevronRight,
+  Bell,
+  BellRing,
 } from 'lucide-react';
 import { WorkspaceTab, WorkspaceTabKind } from '../types/market';
 import { getAsOfMs } from '../engine/timeTravel';
@@ -172,6 +174,9 @@ interface HeaderProps {
   onCloseTab: (tabId: string) => void;
   onAddTab: (kind: WorkspaceTabKind) => void;
   onOpenSpecs: () => void;
+  activeAlertsCount?: number;
+  triggeredAlertsCount?: number;
+  onOpenMemoryAlerts?: (tab: 'memory' | 'alerts') => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -181,6 +186,9 @@ export const Header: React.FC<HeaderProps> = ({
   onCloseTab,
   onAddTab,
   onOpenSpecs,
+  activeAlertsCount = 0,
+  triggeredAlertsCount = 0,
+  onOpenMemoryAlerts,
 }) => {
   const [timePanelOpen, setTimePanelOpen] = useState(false);
   const [liveClock, setLiveClock] = useState<string>(() => formatLiveEtClock(new Date()));
@@ -288,6 +296,33 @@ export const Header: React.FC<HeaderProps> = ({
               {isBacktestActive ? `${timeTravel.date} ${normalizeTimeSec(timeTravel.time)}` : 'Replay'}
             </span>
           </button>
+
+          {onOpenMemoryAlerts && (
+            <button
+              type="button"
+              onClick={() => onOpenMemoryAlerts(triggeredAlertsCount > 0 ? 'alerts' : 'alerts')}
+              className={`px-2 py-1.5 rounded-md text-[12px] font-medium inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer border ${
+                triggeredAlertsCount > 0
+                  ? 'bg-[#F59E0B]/20 border-[#F59E0B]/60 text-[#FCD34D]'
+                  : activeAlertsCount > 0
+                  ? 'bg-[#1E222D] border-[#363A45] text-[#D1D4DC] hover:text-white'
+                  : 'bg-transparent border-transparent hover:bg-[#1E222D] text-[#868993] hover:text-[#F0F3FA]'
+              }`}
+              title="AI Memory & Live Price Alerts"
+              aria-label="Open AI Memory and Price Alerts"
+            >
+              {triggeredAlertsCount > 0 ? (
+                <BellRing className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <Bell className="w-3.5 h-3.5 shrink-0" />
+              )}
+              {(triggeredAlertsCount > 0 || activeAlertsCount > 0) && (
+                <span className="font-mono text-[11px] tabular-nums">
+                  {triggeredAlertsCount > 0 ? `${triggeredAlertsCount}!` : activeAlertsCount}
+                </span>
+              )}
+            </button>
+          )}
 
           <button
             type="button"

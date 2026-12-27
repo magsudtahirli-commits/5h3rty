@@ -324,19 +324,10 @@ export function passesTargetProfitMoveGate(
       ? calExp
       : ev.tpPct ?? 0;
 
-    const potMax =
-      typeof probs.potentialMaxMovePct === 'number' && Number.isFinite(probs.potentialMaxMovePct)
-        ? probs.potentialMaxMovePct
-        : 0;
-    const tp1 =
-      typeof ev.tpPct === 'number' && Number.isFinite(ev.tpPct) && ev.tpPct > 0 ? ev.tpPct : 0;
-    const tp2 =
-      typeof ev.tp2Pct === 'number' && Number.isFinite(ev.tp2Pct) && ev.tp2Pct > 0 ? ev.tp2Pct : 0;
-    // Restore original Magsud-Tahirli target-upside gate: match when the calibrated move OR
-    // direction-aligned structural/upper-tail target reaches targetProfitPct, while keeping
-    // direction alignment, P80 MFE capacity, and exhaustion guards active.
-    const bestTargetPct = Math.max(calProj, calExp, potMax, tp1, tp2);
-    if (bestTargetPct + 1e-9 < targetProfitPct) {
+    // Require the AI's estimated close move itself to meet or exceed targetProfitPct
+    // so far-off TP1/TP2/upper-tail levels can no longer pass low-expected-close stocks.
+    const estClosePct = Math.max(calProj, calExp);
+    if (estClosePct + 1e-9 < targetProfitPct) {
       return false;
     }
 

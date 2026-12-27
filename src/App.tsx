@@ -7,6 +7,8 @@ import { FundamentalAnalyzerView } from './components/FundamentalAnalyzerView';
 import { AiExplainerView } from './components/AiExplainerView';
 import { SpecsModal } from './components/SpecsModal';
 import { TimeTravelBanner } from './components/TimeTravelPanel';
+import { AiMemoryAlertsDrawer } from './components/AiMemoryAlertsDrawer';
+import { AlertSignalBanner } from './components/AlertSignalBanner';
 import {
   AiLaunchRequest,
   EvaluationResult,
@@ -14,8 +16,20 @@ import {
   WorkspaceTab,
   WorkspaceTabKind,
 } from './types/market';
+import { AiMemoryItem, AlertCheckResultItem, PriceAlertItem } from './types/aiMemory';
 import { resolveHoldingDuration } from './engine/precisionFilter';
 import { recordEvaluationSignal } from './engine/intelligenceStore';
+import {
+  AI_MEMORY_UPDATED_EVENT,
+  PRICE_ALERTS_UPDATED_EVENT,
+  dismissTriggeredAlert,
+  loadAiMemories,
+  loadPriceAlerts,
+  playAlertChime,
+  updateAlertLastCheck,
+} from './engine/aiMemoryStore';
+import { formatPrice } from './engine/indicators';
+import { useCallback } from 'react';
 
 export default function App() {
   const nextIdRef = useRef(4);
@@ -29,6 +43,37 @@ export default function App() {
   const [isSpecsOpen, setIsSpecsOpen] = useState(false);
   const [availableEvaluations, setAvailableEvaluations] = useState<EvaluationResult[]>([]);
   const [aiLaunchRequest, setAiLaunchRequest] = useState<AiLaunchRequest | null>(null);
+  const [memories, setMemories] = useState<AiMemoryItem[]>(() => loadAiMemories());
+  const [priceAlerts, setPriceAlerts] = useState<PriceAlertItem[]>(() => loadPriceAlerts());
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerTab, setDrawerTab] = useState<'memory' | 'alerts'>('alerts');
+  const [checkingAlerts, setCheckingAlerts] = useState(false);
+  const [lastAlertsCheckedAt, setLastAlertsCheckedAt] = useState<number | null>(null);
+  const alertCheckInFlightRef = useRef(false);
+
+  useEffect(() => {
+    const syncMemories = () => setMemories(loadAiMemories());
+    const syncAlerts = () => setPriceAlerts(loadPriceAlerts());
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === 'maqsud_ai_memory_v1') syncMemories();
+      if (e.key === 'maqsud_price_alerts_v1') syncAlerts();
+    };
+    const onOpenDrawer = (e: Event) => {
+      const detail = (e as CustomEvent<{ tab?: 'memory' | 'alerts' }>).detail;
+      setDrawerTab(detail?.tab === 'memory' ? 'memory' : 'alerts');
+      setDrawerOpen(true);
+    };
+    window.addEventListener(AI_MEMORY_UPDATED_EVENT, syncMemories);
+    window.addEventListener(PRICE_ALERTS_UPDATED_EVENT, syncAlerts);
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('maqsud:open-memory-alerts', onOpenDrawer);
+    return () => {
+      window.removeEventListener(AI_MEMORY_UPDATED_EVENT, syncMemories);
+      window.removeEventListener(PRICE_ALERTS_UPDATED_EVENT, syncAlerts);
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('maqsud:open-memory-alerts', onOpenDrawer);
+    };
+  }, []);
 
   useEffect(() => {
     const currentUrl = window.location.origin + window.location.pathname;
@@ -46,7 +91,7 @@ export default function App() {
     }
   }, [activeTabId]);
 
-  const registerEvaluation = (ev: EvaluationResult, holdDays?: number) => {
+  const registerEvaluation = useCallback((ev: EvaluationResult, holdDays?: number) => {
     const resolvedHoldDays =
       typeof holdDays === 'number' && Number.isFinite(holdDays)
         ? holdDays
@@ -70,7 +115,129 @@ export default function App() {
         ),
       ].slice(0, 16)
     );
-  };
+  }, []);
+
+  const checkActiveAlertsNow = useCallback(async () => {
+    if (alertCheckInFlightRef.current) return;
+    const currentAlerts = loadPriceAlerts().filter((a) => a.status === 'ACTIVE');
+    if (currentAlerts.length === 0) return;
+    alertCheckInFlightRef.current = true;
+    setCheckingAlerts(true);
+    try {
+      const res = await fetch('/api/alerts/check', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          alerts: currentAlerts.map((a) => ({
+            id: a.id,
+            symbol: a.symbol,
+            kind: a.kind || 'PRICE',
+            targetPrice: a.targetPrice,
+            condition: a.condition,
+            timeframe: a.timeframe,
+            holdDays: a.holdDays,
+            createdAt: a.createdAt,
+            lastCheckedPrice: a.lastCheckedPrice ?? null,
+            newsSentiment: a.newsSentiment,
+            catalystFilter: a.catalystFilter,
+            keyword: a.keyword,
+            signalTrigger: a.signalTrigger,
+            includeRecentNews: a.includeRecentNews,
+            seenEventIds: a.seenEventIds,
+            lastSignal: a.lastSignal ?? null,
+          })),
+        }),
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { results?: AlertCheckResultItem[]; checkedAt?: number };
+      const results = Array.isArray(data?.results) ? data.results : [];
+      if (data?.checkedAt) setLastAlertsCheckedAt(data.checkedAt);
+
+      const newlyTriggered = updateAlertLastCheck(
+        results.map((r) => ({
+          id: r.id,
+          currentPrice: r.currentPrice,
+          triggered: r.triggered,
+          triggeredPrice: r.triggeredPrice,
+          triggeredAt: r.triggeredAt,
+          signalSnapshot: r.signalSnapshot,
+          triggeredEvent: r.triggeredEvent,
+          seenEventIds: r.seenEventIds,
+          lastSignal: r.lastSignal,
+        }))
+      );
+
+      for (const hit of newlyTriggered) {
+        const matchingResult = results.find((r) => r.id === hit.id);
+        if (matchingResult?.evaluation) {
+          registerEvaluation(matchingResult.evaluation, hit.holdDays);
+        }
+        const evKind = hit.kind || 'PRICE';
+        const sigText = hit.triggeredSignal?.signal || '';
+        const isBull =
+          hit.triggeredEvent?.sentiment === 'BEARISH'
+            ? false
+            : hit.triggeredEvent?.sentiment === 'BULLISH'
+            ? true
+            : !sigText.includes('SELL');
+        playAlertChime(isBull);
+        if (
+          typeof window !== 'undefined' &&
+          'Notification' in window &&
+          Notification.permission === 'granted'
+        ) {
+          try {
+            let title: string;
+            let body: string;
+            if (evKind === 'NEWS' || evKind === 'EARNINGS') {
+              const kindTag = evKind === 'EARNINGS' ? 'Earnings' : 'News';
+              const sentTag = hit.triggeredEvent?.sentiment ? `${hit.triggeredEvent.sentiment} ` : '';
+              title = `${hit.symbol} ${sentTag}${kindTag} Alert`;
+              body = hit.triggeredEvent?.title || 'New headline matched your alert.';
+            } else if (evKind === 'SIGNAL') {
+              title = `${hit.symbol} Signal Alert`;
+              body =
+                hit.triggeredEvent?.title ||
+                (hit.triggeredSignal
+                  ? `${hit.triggeredSignal.signal} (${hit.triggeredSignal.confidence}% conf)`
+                  : 'Signal condition triggered.');
+            } else {
+              const sigLabel = hit.triggeredSignal
+                ? `${hit.triggeredSignal.signal} (${hit.triggeredSignal.confidence}% conf)`
+                : 'Price target reached';
+              title = `${hit.symbol} Alert · ${formatPrice(hit.triggeredPrice ?? hit.targetPrice)}`;
+              body = `${sigLabel} — target ${formatPrice(hit.targetPrice)} hit.`;
+            }
+            new Notification(title, { body });
+          } catch {
+            // ignore notification errors
+          }
+        }
+        window.dispatchEvent(new CustomEvent('maqsud:alert-signal-fired', { detail: hit }));
+      }
+    } catch {
+      // ignore transient network failures while polling
+    } finally {
+      alertCheckInFlightRef.current = false;
+      setCheckingAlerts(false);
+    }
+  }, [registerEvaluation]);
+
+  const activeAlertsCount = priceAlerts.filter((a) => a.status === 'ACTIVE').length;
+  const triggeredAlertsBanner = priceAlerts.filter(
+    (a) => a.status === 'TRIGGERED' && !a.dismissed
+  );
+
+  useEffect(() => {
+    if (activeAlertsCount === 0) return;
+    void checkActiveAlertsNow();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void checkActiveAlertsNow();
+      }
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [activeAlertsCount, checkActiveAlertsNow]);
 
   const handleAddTab = (kind: WorkspaceTabKind) => {
     const num = nextIdRef.current++;
@@ -253,6 +420,12 @@ export default function App() {
         onCloseTab={handleCloseTab}
         onAddTab={handleAddTab}
         onOpenSpecs={() => setIsSpecsOpen(true)}
+        activeAlertsCount={activeAlertsCount}
+        triggeredAlertsCount={triggeredAlertsBanner.length}
+        onOpenMemoryAlerts={(tab) => {
+          setDrawerTab(tab);
+          setDrawerOpen(true);
+        }}
       />
 
       {/* Full-width TradingView-style Workspace */}
@@ -322,8 +495,52 @@ export default function App() {
         </div>
       </footer>
 
-      {/* Modals */}
+      {/* Modals & Drawers */}
       <SpecsModal isOpen={isSpecsOpen} onClose={() => setIsSpecsOpen(false)} />
+      <AiMemoryAlertsDrawer
+        isOpen={drawerOpen}
+        initialTab={drawerTab}
+        memories={memories}
+        alerts={priceAlerts}
+        checkingAlerts={checkingAlerts}
+        lastCheckedAt={lastAlertsCheckedAt}
+        onClose={() => setDrawerOpen(false)}
+        onCheckNow={() => void checkActiveAlertsNow()}
+        onOpenAnalyzer={(sym, days) => handleAnalyzeTickerInNewTab(sym, 'stocks', days)}
+        onAskAiAlert={(alert) => {
+          const evKind = alert.kind || 'PRICE';
+          const sig = alert.triggeredSignal;
+          const ev = alert.triggeredEvent;
+          const prompt =
+            evKind === 'NEWS' || evKind === 'EARNINGS'
+              ? `My ${evKind === 'EARNINGS' ? 'quarterly report' : 'news'} alert on ${alert.symbol} just fired (${ev?.sentiment || 'NEWS'} · ${ev?.catalystType || 'Catalyst'}): "${ev?.title || 'New headline'}". Explain what this means for the stock, key levels, and whether it confirms the live signal${sig ? ` (${sig.signal}, ${sig.confidence}% conf)` : ''}.`
+              : evKind === 'SIGNAL'
+              ? `My live signal alert on ${alert.symbol} just fired: ${ev?.title || sig?.signal || 'signal triggered'}${sig ? ` (${sig.confidence}% conf, score ${sig.score}, ${sig.timeframe})` : ''}. Break down the setup, risk, and key levels.`
+              : sig
+              ? `My price alert on ${alert.symbol} just hit ${formatPrice(alert.triggeredPrice ?? alert.targetPrice)} (target ${formatPrice(alert.targetPrice)}). The app generated ${sig.signal} (${sig.confidence}% conf, score ${sig.score}, ${sig.timeframe}). Break down whether I should act on this signal and the key levels.`
+              : `My price alert on ${alert.symbol} just hit ${formatPrice(alert.triggeredPrice ?? alert.targetPrice)}. Check the live signal and tell me what to watch.`;
+          handleOpenAiExplainer(alert.symbol, alert.holdDays, undefined, prompt);
+        }}
+      />
+      <AlertSignalBanner
+        alerts={triggeredAlertsBanner}
+        onDismiss={(id) => dismissTriggeredAlert(id)}
+        onOpenChart={(sym, days) => handleAnalyzeTickerInNewTab(sym, 'stocks', days)}
+        onAskAi={(alert) => {
+          const evKind = alert.kind || 'PRICE';
+          const sig = alert.triggeredSignal;
+          const ev = alert.triggeredEvent;
+          const prompt =
+            evKind === 'NEWS' || evKind === 'EARNINGS'
+              ? `My ${evKind === 'EARNINGS' ? 'quarterly report' : 'news'} alert on ${alert.symbol} just fired (${ev?.sentiment || 'NEWS'} · ${ev?.catalystType || 'Catalyst'}): "${ev?.title || 'New headline'}". Explain what this means for the stock, key levels, and whether it confirms the live signal${sig ? ` (${sig.signal}, ${sig.confidence}% conf)` : ''}.`
+              : evKind === 'SIGNAL'
+              ? `My live signal alert on ${alert.symbol} just fired: ${ev?.title || sig?.signal || 'signal triggered'}${sig ? ` (${sig.confidence}% conf, score ${sig.score}, ${sig.timeframe})` : ''}. Break down the setup, risk, and key levels.`
+              : sig
+              ? `My price alert on ${alert.symbol} just hit ${formatPrice(alert.triggeredPrice ?? alert.targetPrice)} (target ${formatPrice(alert.targetPrice)}). The app generated ${sig.signal} (${sig.confidence}% conf, score ${sig.score}, ${sig.timeframe}). Break down whether I should act on this signal and the key levels.`
+              : `My price alert on ${alert.symbol} just hit ${formatPrice(alert.triggeredPrice ?? alert.targetPrice)}. Check the live signal and tell me what to watch.`;
+          handleOpenAiExplainer(alert.symbol, alert.holdDays, undefined, prompt);
+        }}
+      />
     </div>
   );
 }

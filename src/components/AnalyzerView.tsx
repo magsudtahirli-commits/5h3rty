@@ -690,7 +690,7 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
                         </strong>
                       </span>
                       <span className="tabular-nums">
-                        Projected:{' '}
+                        Est. Close:{' '}
                         <strong
                           className={
                             projectedMove && projectedMove.direction === 'UP'
@@ -820,8 +820,8 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
                   >
                     <div className="text-[9px] font-mono text-slate-400 uppercase whitespace-nowrap">
                       {projectedMove?.direction === 'FLAT'
-                        ? 'Projected Price'
-                        : `Projected Price (${holdHorizon.shortLabel})`}
+                        ? 'Est. Close Range'
+                        : `Est. Close Range (${holdHorizon.shortLabel})`}
                     </div>
                     <div
                       className={`text-xs sm:text-sm font-black font-mono mt-0.5 tabular-nums ${
@@ -832,14 +832,26 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
                           : 'text-amber-300'
                       }`}
                     >
-                      {projectedMove?.projectedPrice != null ? (
-                        <>
-                          {formatPrice(projectedMove.projectedPrice)}{' '}
-                          <span className="text-[10px] sm:text-xs font-bold opacity-90">
-                            ({projectedMove.headline})
-                          </span>
-                        </>
-                      ) : (
+                      {projectedMove?.projectedPrice != null ? (() => {
+                        const maePct = data.probabilities?.predictionMaePct;
+                        if (typeof maePct === 'number' && Number.isFinite(maePct) && maePct > 0) {
+                          const lowP = Math.max(0.0001, projectedMove.projectedPrice * (1 - maePct / 100));
+                          const highP = projectedMove.projectedPrice * (1 + maePct / 100);
+                          return (
+                            <>
+                              {formatPrice(lowP)} – {formatPrice(highP)}
+                            </>
+                          );
+                        }
+                        return (
+                          <>
+                            {formatPrice(projectedMove.projectedPrice)}{' '}
+                            <span className="text-[10px] sm:text-xs font-bold opacity-90">
+                              ({projectedMove.headline})
+                            </span>
+                          </>
+                        );
+                      })() : (
                         projectedMove?.headline || '0.0%'
                       )}
                     </div>
@@ -848,16 +860,15 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
                         projectedMove.subtext
                       ) : (
                         <>
-                          {data.probabilities?.projectedTargetSource
-                            ? `${data.probabilities.projectedTargetSource} · `
+                          {projectedMove?.projectedPrice != null ? `Mid ${formatPrice(projectedMove.projectedPrice)} (${projectedMove.headline})` : ''}
+                          {typeof data.probabilities?.predictionMaePct === 'number' && data.probabilities.predictionMaePct > 0
+                            ? ` · ±${data.probabilities.predictionMaePct.toFixed(1)}% err`
                             : ''}
                           {projectedMove?.extendedPrice != null && projectedMove?.extendedMovePct != null
-                            ? `Max ${projectedMove.direction === 'UP' ? 'Target' : 'Drop'}: ${formatPrice(projectedMove.extendedPrice)} (${
+                            ? ` · Max: ${formatPrice(projectedMove.extendedPrice)} (${
                                 projectedMove.extendedMovePct > 0 ? '+' : ''
                               }${projectedMove.extendedMovePct.toFixed(1)}%)`
-                            : projectedMove
-                            ? projectedMove.subtext
-                            : 'No directional move'}
+                            : ''}
                         </>
                       )}
                     </div>

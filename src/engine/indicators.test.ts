@@ -701,7 +701,11 @@ test('high-volatility 15m Same Day breakouts unlock >=25% targets without false 
       potentialMaxMovePct: 9.0,
     },
   });
-  assert.equal(passesPrecisionFilter(largeStructuralTargetSmallForecast, { targetProfitPct: 25 }), true);
+  assert.equal(
+    passesPrecisionFilter(largeStructuralTargetSmallForecast, { targetProfitPct: 25 }),
+    false,
+    'Far-off structural TP1/TP2 must not bypass Min Gain when estimated close is only +3.5%'
+  );
   assert.equal(passesPrecisionFilter(largeStructuralTargetSmallForecast, { targetProfitPct: 70 }), false);
 
   const oppositeDirectionLargeForecast = makeMockEvaluation({
@@ -731,13 +735,13 @@ test('high-volatility 15m Same Day breakouts unlock >=25% targets without false 
   );
   assert.equal(
     passesPrecisionFilter(realisticSwingTargetSetup, { targetProfitPct: 15 }),
-    true,
-    'Setup with +37.1% TP2/potentialMax target must pass 15% Min Gain filter under original target-upside mode'
+    false,
+    'Setup with +13.6% estimated close must be rejected when requesting 15% Min Gain even if TP2 is +37.1%'
   );
   assert.equal(
     passesPrecisionFilter(realisticSwingTargetSetup, { targetProfitPct: 40 }),
     false,
-    'Setup with +37.1% max target must be rejected when requesting 40% Min Gain'
+    'Setup with +13.6% estimated close must be rejected when requesting 40% Min Gain'
   );
 });
 
@@ -2918,8 +2922,8 @@ test('Big-move accuracy: slows stocks avoid TP2 inflation and Min Gain filters o
   });
   assert.equal(
     passesPrecisionFilter(oneOffSpikeOnly, { targetProfitPct: 15 }),
-    true,
-    'Loosened P50/P80 MFE gate allows volatile setups with 14.5% P80 MFE and 24% TP2 on 15% Min Gain'
+    false,
+    'Setup with +12.2% estimated close must be rejected when requesting 15% Min Gain even if TP2 is 24%'
   );
 
   // 3) End-to-end slow daily series must NOT inflate potentialMaxMovePct from raw TP2 when non-expanding
