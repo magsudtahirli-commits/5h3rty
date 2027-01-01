@@ -609,31 +609,33 @@ export function predictHorizonCalibratedMove(input: CalibratedMoveInput): Projec
       ? clamp(1 + rawAnalogClose / Math.max(horVolScaled * 0.9, 1.0), 0.38, 1.0)
       : 1.0;
 
-  // Empirical OLS shrinkage (~0.50x) cuts noise-driven close forecast error below the 0% baseline RMSE
+  // Empirical shrinkage grounded to actual close returns (beats naive 0% RMSE instead of over-predicting tail moves)
+  const edgeStrength = clamp((convictionProbPct - 46) / 38, 0.12, 1.0);
+  const edgeShrink = 0.20 + 0.36 * edgeStrength;
   const rawCloseBlended =
     (analogDirCloseSamples.length >= 6
-      ? 0.50 * shrunkAnalog + 0.50 * theoExpected
+      ? 0.56 * shrunkAnalog + 0.44 * theoExpected
       : theoExpected) *
     analogDamp *
-    0.5;
+    edgeShrink;
 
   // Tight cap grounded to actual horizon close distribution (expanding catalysts still keep proportional room)
   const expCapMult = isIntradayTf
     ? lowVolDead || exhaustedChase
-      ? 0.16
-      : 0.20 + 0.14 * expDrive
+      ? 0.10
+      : 0.14 + 0.10 * expDrive
     : lowVolDead
-    ? 0.18
+    ? 0.11
     : exhaustedChase
-    ? 0.22
-    : 0.22 + 0.28 * expDrive + (breakoutVolumeCatalyst ? 0.12 : 0);
+    ? 0.14
+    : 0.14 + 0.20 * expDrive + (breakoutVolumeCatalyst ? 0.08 : 0);
   const absMoveCap = Math.max(
-    empiricalP50AbsClose * (lowVolDead ? 0.45 : exhaustedChase ? 0.48 : 0.50 + 0.28 * expDrive),
-    shrunkAnalog * (0.90 + 0.22 * expDrive),
+    empiricalP50AbsClose * (lowVolDead ? 0.28 : exhaustedChase ? 0.32 : 0.32 + 0.22 * expDrive),
+    shrunkAnalog * (0.62 + 0.22 * expDrive),
     horVolScaled * expCapMult,
-    empiricalP50Mfe * (breakoutVolumeCatalyst ? 0.72 : 0.42)
+    empiricalP50Mfe * (breakoutVolumeCatalyst ? 0.46 : 0.28)
   );
-  const netExpected = Math.max(0.15, Math.min(absMoveCap, rawCloseBlended) - roundTripCost * 0.5);
+  const netExpected = Math.max(0.10, Math.min(absMoveCap, rawCloseBlended) - roundTripCost * 0.4);
 
   // Realistic achievable upper target (Potential Max Move): anchored directly to empirical P50-P68 MFE
   // without stacked 1.24-1.50x multipliers on top of P80 that previously cut hit rates below 25%.

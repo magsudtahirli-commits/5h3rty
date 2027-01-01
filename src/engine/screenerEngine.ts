@@ -484,9 +484,9 @@ export async function runMarketScreener(
   let benchmarkResolved: MarketBenchmarkData | null = markets.includes('stocks') ? null : {};
 
   // High-throughput sliding worker pool across query1/query2 hosts with non-blocking spark pre-probing
-  const CONCURRENCY = Math.min(128, Math.max(1, remainingCount));
+  const CONCURRENCY = Math.min(160, Math.max(1, remainingCount));
   const useSparkPreProbe = asOfMs == null && remainingCount >= 20;
-  const SPARK_BLOCK_SIZE = 160;
+  const SPARK_BLOCK_SIZE = 320;
   const blockProbeMap = new Map<number, Promise<void>>();
   const ensureBlockProbed = (blockIdx: number): Promise<void> => {
     if (!useSparkPreProbe) return Promise.resolve();
@@ -518,7 +518,7 @@ export async function runMarketScreener(
         : Promise.resolve();
     blockProbeMap.set(blockIdx, p);
     // Clean old block handles so memory stays O(1)
-    if (blockIdx >= 3) blockProbeMap.delete(blockIdx - 3);
+    if (blockIdx >= 4) blockProbeMap.delete(blockIdx - 4);
     return p;
   };
 
@@ -549,9 +549,12 @@ export async function runMarketScreener(
       if (useSparkPreProbe && peeked === 'miss') {
         const blockIdx = Math.floor((candidateIndex - initialOffset) / SPARK_BLOCK_SIZE);
         const blockProbe = ensureBlockProbed(blockIdx);
-        // Overlap-prefetch the next block in the background while workers analyze the current block
+        // Overlap-prefetch the next two blocks in the background while workers analyze the current block
         if (initialOffset + (blockIdx + 1) * SPARK_BLOCK_SIZE < selectedCandidates.length) {
           void ensureBlockProbed(blockIdx + 1);
+        }
+        if (initialOffset + (blockIdx + 2) * SPARK_BLOCK_SIZE < selectedCandidates.length) {
+          void ensureBlockProbed(blockIdx + 2);
         }
         const alreadyKnownPrice = !priceFilterEnabled && item.Price !== undefined && item.Price > 0;
         if (!alreadyKnownPrice) {

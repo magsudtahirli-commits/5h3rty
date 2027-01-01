@@ -733,7 +733,11 @@ export interface SniperChecklist {
 }
 
 export type WorkspaceTabKind =
+  | 'checking'
+  | 'news'
   | 'screener'
+  | 'regular_screener'
+  | 'charts'
   | 'analyzer'
   | 'fundamental_screener'
   | 'fundamental_analyzer'
@@ -756,7 +760,7 @@ export interface AiChatMessage {
   timestamp: number;
   actions?: Array<{
     id: string;
-    kind: 'memory_saved' | 'memory_deleted' | 'alert_created' | 'alert_cancelled';
+    kind: 'memory_saved' | 'memory_deleted' | 'alert_created' | 'alert_cancelled' | 'indicator_saved';
     label: string;
     detail?: string;
     symbol?: string;

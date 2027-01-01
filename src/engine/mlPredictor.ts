@@ -593,13 +593,18 @@ function fitBinaryHead(X: Float64Array[], indices: number[], targets: number[], 
     }
   }
 
-  const momentum = new Float64Array(FEATURE_COUNT);
-  let biasMomentum = 0;
-  const l2 = absMode ? 1.25 : 1.15;
-  const grad = new Float64Array(FEATURE_COUNT);
-  for (let epoch = 0; epoch < 24; epoch++) {
+  // Exact Newton/IRLS solver for recency-weighted L2 logistic regression
+  const l2Scaled = (absMode ? 1.85 : 1.55) * n;
+  const bPenalty = (absMode ? 0.5 : 0.35) * n;
+  const dim = FEATURE_COUNT + 1;
+  const hess = new Float64Array(dim * dim);
+  const grad = new Float64Array(dim);
+  const aug = new Float64Array(dim * (dim + 1));
+  const step = new Float64Array(dim);
+
+  for (let iter = 0; iter < 8; iter++) {
+    hess.fill(0);
     grad.fill(0);
-    let gradB = 0;
     for (let k = 0, base = 0; k < n; k++, base += FEATURE_COUNT) {
       const z =
         b +
@@ -617,28 +622,86 @@ function fitBinaryHead(X: Float64Array[], indices: number[], targets: number[], 
         w[11] * featFlat[base + 11];
       const clampedZ = z > 20 ? 20 : z < -20 ? -20 : z;
       const sig = 1 / (1 + Math.exp(-clampedZ));
-      const error = (sig - targets[k]) * weights[k];
-      gradB += error;
-      grad[0] += error * featFlat[base];
-      grad[1] += error * featFlat[base + 1];
-      grad[2] += error * featFlat[base + 2];
-      grad[3] += error * featFlat[base + 3];
-      grad[4] += error * featFlat[base + 4];
-      grad[5] += error * featFlat[base + 5];
-      grad[6] += error * featFlat[base + 6];
-      grad[7] += error * featFlat[base + 7];
-      grad[8] += error * featFlat[base + 8];
-      grad[9] += error * featFlat[base + 9];
-      grad[10] += error * featFlat[base + 10];
-      grad[11] += error * featFlat[base + 11];
+      const wt = weights[k];
+      const gErr = (sig - targets[k]) * wt;
+      const hVal = Math.max(1e-4, sig * (1 - sig)) * wt;
+      grad[0] += gErr;
+      hess[0] += hVal;
+      for (let f = 0; f < FEATURE_COUNT; f++) {
+        const xf = featFlat[base + f];
+        const f1 = f + 1;
+        grad[f1] += gErr * xf;
+        const hxf = hVal * xf;
+        hess[f1] += hxf;
+        hess[f1 * dim] += hxf;
+        const rowOff = f1 * dim;
+        for (let f2 = f; f2 < FEATURE_COUNT; f2++) {
+          hess[rowOff + f2 + 1] += hxf * featFlat[base + f2];
+        }
+      }
     }
-    const step = 0.16 / (1 + epoch * 0.08);
-    biasMomentum = 0.55 * biasMomentum + 0.45 * (gradB / n + 0.35 * (b - bInit));
-    b -= step * biasMomentum;
+    hess[0] += bPenalty;
+    grad[0] += bPenalty * (b - bInit);
     for (let f = 0; f < FEATURE_COUNT; f++) {
-      momentum[f] = 0.55 * momentum[f] + 0.45 * (grad[f] / n + l2 * w[f]);
-      w[f] -= step * momentum[f];
+      const f1 = f + 1;
+      hess[f1 * dim + f1] += l2Scaled;
+      grad[f1] += l2Scaled * w[f];
+      for (let f2 = f + 1; f2 < FEATURE_COUNT; f2++) {
+        hess[(f2 + 1) * dim + f1] = hess[f1 * dim + f2 + 1];
+      }
     }
+    // Gaussian elimination with partial pivoting on dim x (dim + 1)
+    const stride = dim + 1;
+    for (let r = 0; r < dim; r++) {
+      const rOff = r * dim;
+      const aOff = r * stride;
+      for (let c = 0; c < dim; c++) aug[aOff + c] = hess[rOff + c];
+      aug[aOff + dim] = grad[r];
+    }
+    for (let i = 0; i < dim; i++) {
+      let pivotRow = i;
+      let maxAbs = Math.abs(aug[i * stride + i]);
+      for (let r = i + 1; r < dim; r++) {
+        const cand = Math.abs(aug[r * stride + i]);
+        if (cand > maxAbs) {
+          maxAbs = cand;
+          pivotRow = r;
+        }
+      }
+      if (pivotRow !== i) {
+        const offA = i * stride;
+        const offB = pivotRow * stride;
+        for (let c = i; c <= dim; c++) {
+          const tmp = aug[offA + c];
+          aug[offA + c] = aug[offB + c];
+          aug[offB + c] = tmp;
+        }
+      }
+      const piv = aug[i * stride + i];
+      if (!Number.isFinite(piv) || Math.abs(piv) < 1e-10) continue;
+      for (let r = i + 1; r < dim; r++) {
+        const rOff = r * stride;
+        const factor = aug[rOff + i] / piv;
+        for (let c = i; c <= dim; c++) aug[rOff + c] -= factor * aug[i * stride + c];
+      }
+    }
+    for (let i = dim - 1; i >= 0; i--) {
+      const iOff = i * stride;
+      let sum = aug[iOff + dim];
+      for (let c = i + 1; c < dim; c++) sum -= aug[iOff + c] * step[c];
+      const piv = aug[iOff + i];
+      step[i] = Number.isFinite(piv) && Math.abs(piv) >= 1e-10 ? sum / piv : 0;
+    }
+    // Damped Newton update for numerical safety
+    let maxStep = Math.abs(step[0]);
+    for (let f = 0; f < FEATURE_COUNT; f++) {
+      const af = Math.abs(step[f + 1]);
+      if (af > maxStep) maxStep = af;
+    }
+    const alpha = maxStep > 1.0 ? 1.0 / maxStep : 1.0;
+    b -= alpha * step[0];
+    for (let f = 0; f < FEATURE_COUNT; f++) w[f] -= alpha * step[f + 1];
+    if (alpha * maxStep < 1e-4) break;
   }
 
   // Standalone boosted stump model using single-pass 6-bin histogram over THRESHOLDS = [-0.55, -0.25, 0, 0.25, 0.55]

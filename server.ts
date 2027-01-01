@@ -14,12 +14,18 @@ import { resolveHoldingDuration } from './src/engine/precisionFilter.ts';
 import { MarketType, Timeframe, TradeStyle, ScreenerFilterOptions, DeskSummary, EvaluationResult, OHLCV } from './src/types/market.ts';
 import { FundamentalScreenerFilters, FundamentalThesis, FundamentalVerdict } from './src/types/fundamental.ts';
 import { analyzeCompanyFundamentals, runFundamentalScreener } from './src/engine/fundamentalScreener.ts';
+import { runRegularScreener } from './src/engine/regularScreener.ts';
+import { sanitizeCustomFilters } from './src/engine/customFilterEngine.ts';
 import { PreMarketNewsFilters } from './src/types/premarketNews.ts';
 import {
   fetchTickerNewsForSignal,
   runPreMarketNewsScreener,
   TickerSignalNewsResult,
 } from './src/engine/preMarketNews.ts';
+import {
+  fetchStockNewsSearch,
+  normalizeNewsLookbackHours,
+} from './src/engine/stockNewsFetcher.ts';
 import {
   matchNewsAlertItem,
   matchSignalAlertTrigger,
@@ -52,6 +58,24 @@ import {
   shouldRetryXplGatewayRequest,
 } from './src/engine/xplGateway.ts';
 import {
+  KeyHealthPool,
+  classifyKeyCooldownMs,
+  collectEnvApiKeys,
+  extractErrorStatusAndMessage,
+  isAccountOrAuthKeyError,
+  isModelOnlyLockError,
+  isRateLimitOrQuotaError,
+} from './src/engine/apiKeyFailover.ts';
+import {
+  fetchStockCheckChart,
+  fetchStockCheckCustomChart,
+  fetchStockCheckFull,
+  fetchStockCheckLiveTick,
+  normalizeCheckRange,
+  parseCustomRangeDates,
+  searchStockCheckSymbols,
+} from './src/engine/stockCheckFetcher.ts';
+import {
   assertNoFuture,
   buildAsOfPromptBlock,
   computeForwardOutcome,
@@ -73,6 +97,13 @@ import {
   findUniverseItem,
   getAssetIndustry,
 } from './src/engine/universe.ts';
+import {
+  buildPineValidationCandles,
+  checkIndicatorMatchesRequest,
+  PINE_ENGINE_SPEC_PROMPT,
+  validatePineScript,
+} from './src/engine/pineScriptValidator.ts';
+import { extractPineScriptsFromMarkdown } from './src/engine/pineIndicatorStore.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -81,19 +112,45 @@ dotenv.config({ path: [path.resolve(__dirname, '.env.local'), path.resolve(__dir
 const ANALYSIS_CACHE_TTL_MS = 45 * 1000;
 const analysisCache = new Map<string, { timestamp: number; evaluation: any }>();
 
+const GEMINI_KEY_NAME_PATTERN = /^GEMINI_(?:BACKUP_)?API_KEY(?:S|_\d+)?$/i;
+const geminiKeyHealth = new KeyHealthPool();
+
+function isValidGeminiApiKey(candidate: string | undefined): candidate is string {
+  if (!candidate) return false;
+  const trimmed = candidate.trim();
+  return Boolean(trimmed && trimmed !== 'MY_GEMINI_API_KEY' && !/\s/.test(trimmed));
+}
+
+function readEnvFileGeminiKeys(): string[] {
+  const keys: string[] = [];
+  for (const filename of ['.env.local', '.env']) {
+    const filePath = path.resolve(__dirname, filename);
+    try {
+      if (!fs.existsSync(filePath)) continue;
+      const parsed = dotenv.parse(fs.readFileSync(filePath, 'utf8'));
+      keys.push(...collectEnvApiKeys(parsed, GEMINI_KEY_NAME_PATTERN, isValidGeminiApiKey));
+    } catch {
+      // ignore unreadable local env file
+    }
+  }
+  return keys;
+}
+
+function getGeminiApiKeyCandidates(): string[] {
+  const envKeys = collectEnvApiKeys(process.env, GEMINI_KEY_NAME_PATTERN, isValidGeminiApiKey);
+  const fileKeys = readEnvFileGeminiKeys();
+  const deduped = Array.from(new Set([...envKeys, ...fileKeys]));
+  return geminiKeyHealth.orderKeys(deduped);
+}
+
 function isGeminiConfigured(): boolean {
-  const key = process.env.GEMINI_API_KEY?.trim();
-  return Boolean(key && key !== 'MY_GEMINI_API_KEY');
+  return getGeminiApiKeyCandidates().length > 0;
 }
 
-let cachedAudioAiKey = '';
-let cachedAudioAi: GoogleGenAI | null = null;
-
-function getGeminiClient(): GoogleGenAI | null {
-  if (!isGeminiConfigured()) return null;
-  const key = process.env.GEMINI_API_KEY!.trim();
+function createGeminiClient(apiKey: string, apiVersion?: string): GoogleGenAI {
   return new GoogleGenAI({
-    apiKey: key,
+    apiKey,
+    ...(apiVersion ? { apiVersion } : {}),
     httpOptions: {
       headers: {
         'User-Agent': 'aistudio-build',
@@ -102,21 +159,49 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
-function getAudioGeminiClient(): GoogleGenAI | null {
-  if (!isGeminiConfigured()) return null;
-  const key = process.env.GEMINI_API_KEY!.trim();
-  if (cachedAudioAi && cachedAudioAiKey === key) return cachedAudioAi;
-  cachedAudioAiKey = key;
-  cachedAudioAi = new GoogleGenAI({
-    apiKey: key,
-    apiVersion: 'v1beta',
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
+const cachedAudioAiClients = new Map<string, GoogleGenAI>();
+
+function getGeminiClients(): Array<{ apiKey: string; client: GoogleGenAI }> {
+  return getGeminiApiKeyCandidates().map((apiKey) => ({
+    apiKey,
+    client: createGeminiClient(apiKey),
+  }));
+}
+
+function getAudioGeminiClients(): Array<{ apiKey: string; client: GoogleGenAI }> {
+  return getGeminiApiKeyCandidates().map((apiKey) => {
+    let client = cachedAudioAiClients.get(apiKey);
+    if (!client) {
+      client = createGeminiClient(apiKey, 'v1beta');
+      cachedAudioAiClients.set(apiKey, client);
+    }
+    return { apiKey, client };
   });
-  return cachedAudioAi;
+}
+
+function recordGeminiKeyError(apiKey: string, err: unknown): void {
+  const { status, message } = extractErrorStatusAndMessage(err);
+  const cooldownMs = classifyKeyCooldownMs(status, message);
+  if (cooldownMs > 0) {
+    geminiKeyHealth.markFailed(apiKey, cooldownMs);
+  }
+}
+
+function makeAttemptAbortSignal(parentSignal: AbortSignal, timeoutMs: number): AbortSignal {
+  if (typeof AbortSignal.any === 'function' && typeof AbortSignal.timeout === 'function') {
+    return AbortSignal.any([parentSignal, AbortSignal.timeout(timeoutMs)]);
+  }
+  return parentSignal;
+}
+
+function extractJsonObjectText(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced?.[1]) return fenced[1].trim();
+  const start = trimmed.indexOf('{');
+  const end = trimmed.lastIndexOf('}');
+  if (start >= 0 && end > start) return trimmed.slice(start, end + 1);
+  return trimmed;
 }
 
 const STUDIO_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
@@ -250,6 +335,41 @@ const XPL_DEFAULT_MODELS = [
   'gemini-2.5-flash',
 ] as const;
 
+const XPL_KEY_NAME_PATTERN = /^XPL_(?:BACKUP_)?API_KEY(?:S|_\d+)?$/i;
+const xplKeyHealth = new KeyHealthPool();
+
+// In-memory cache of per-key locked models so we skip them in 0ms without affecting other keys
+const xplLockedModels = new Map<string, number>();
+const XPL_LOCKED_MODEL_TTL_MS = 10 * 60 * 1000;
+
+function xplLockCacheKey(apiKey: string, model: string): string {
+  return `${apiKey.slice(-10)}:${model}`;
+}
+
+function isXplModelLockedError(msg: string): boolean {
+  return isModelOnlyLockError(msg);
+}
+
+function isXplModelCachedLocked(apiKey: string, model: string): boolean {
+  const k = xplLockCacheKey(apiKey, model);
+  const ts = xplLockedModels.get(k);
+  if (!ts) return false;
+  if (Date.now() - ts > XPL_LOCKED_MODEL_TTL_MS) {
+    xplLockedModels.delete(k);
+    return false;
+  }
+  return true;
+}
+
+function recordXplKeyFailure(apiKey: string, status: number, message: string): boolean {
+  const cooldownMs = classifyKeyCooldownMs(status, message);
+  if (cooldownMs > 0) {
+    xplKeyHealth.markFailed(apiKey, cooldownMs);
+    return true;
+  }
+  return false;
+}
+
 function isValidXplApiKey(candidate: string | undefined): candidate is string {
   if (!candidate) return false;
   const trimmed = candidate.trim();
@@ -264,9 +384,7 @@ function readEnvFileXplKeys(): string[] {
     try {
       if (!fs.existsSync(filePath)) continue;
       const parsed = dotenv.parse(fs.readFileSync(filePath, 'utf8'));
-      if (isValidXplApiKey(parsed.XPL_API_KEY)) {
-        keys.push(parsed.XPL_API_KEY.trim());
-      }
+      keys.push(...collectEnvApiKeys(parsed, XPL_KEY_NAME_PATTERN, isValidXplApiKey));
     } catch {
       // ignore unreadable local env file
     }
@@ -275,20 +393,15 @@ function readEnvFileXplKeys(): string[] {
 }
 
 function getXplApiKeyCandidates(): string[] {
-  const candidates: string[] = [];
-  const envKey = process.env.XPL_API_KEY?.trim();
-  const swappedModelKey = process.env.XPL_MODEL?.trim();
-
-  if (isValidXplApiKey(envKey)) {
-    candidates.push(envKey);
-  }
-  if (isValidXplApiKey(swappedModelKey)) {
-    candidates.push(swappedModelKey);
-  }
-  for (const fileKey of readEnvFileXplKeys()) {
-    candidates.push(fileKey);
-  }
-  return Array.from(new Set(candidates));
+  const envKeys = collectEnvApiKeys(
+    process.env,
+    XPL_KEY_NAME_PATTERN,
+    isValidXplApiKey,
+    [process.env.XPL_MODEL]
+  );
+  const fileKeys = readEnvFileXplKeys();
+  const deduped = Array.from(new Set([...envKeys, ...fileKeys]));
+  return xplKeyHealth.orderKeys(deduped);
 }
 
 function isXplConfigured(): boolean {
@@ -320,7 +433,7 @@ function sanitizeGatewayErrorText(text: string): string {
     .slice(0, 320);
 }
 
-const XPL_RETRY_DELAYS_MS = [500, 1500] as const;
+const XPL_RETRY_DELAYS_MS = [300, 900] as const;
 
 async function waitForXplRetry(delayMs: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) {
@@ -344,8 +457,10 @@ async function waitForXplRetry(delayMs: number, signal: AbortSignal): Promise<vo
 async function fetchXplChatCompletion(
   body: Record<string, unknown>,
   apiKey: string,
-  signal: AbortSignal
+  signal: AbortSignal,
+  options?: { allowRateLimitRetry?: boolean }
 ): Promise<Response> {
+  const allowRateLimitRetry = options?.allowRateLimitRetry ?? true;
   for (let attempt = 0; ; attempt++) {
     const response = await fetch(XPL_CHAT_COMPLETIONS_URL, {
       method: 'POST',
@@ -366,6 +481,14 @@ async function fetchXplChatCompletion(
       errorMessage = String(parsed?.error?.message || responseText);
     } catch {
       // Keep the gateway's plain-text error for retry classification.
+    }
+
+    if (isAccountOrAuthKeyError(response.status, errorMessage)) {
+      return response;
+    }
+
+    if (!allowRateLimitRetry && isRateLimitOrQuotaError(response.status, errorMessage)) {
+      return response;
     }
 
     if (
@@ -1197,8 +1320,8 @@ async function startServer() {
 
   // API Route: Optional Gemini AI Institutional Desk Synthesis over computed quantitative metrics
   app.post('/api/ai-thesis', async (req, res) => {
-    const ai = getGeminiClient();
-    if (!ai) {
+    const geminiClients = getGeminiClients();
+    if (geminiClients.length === 0) {
       return res.json({ deskSummary: null });
     }
     try {
@@ -1227,33 +1350,40 @@ async function startServer() {
       const systemInstruction = asOfBlock ? `${asOfBlock}${baseSystemInstruction}` : baseSystemInstruction;
       const promptContents = `${asOfBlock}Analyze this quantitative market telemetry and provide a concise institutional desk verdict, optimal execution plan, and primary risk warning.\nTelemetry JSON:\n${JSON.stringify(safeMetrics)}`;
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: promptContents,
-        config: {
-          systemInstruction,
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              verdict: { type: Type.STRING, description: '1-2 sentence institutional bias and conviction summary.' },
-              executionPlan: { type: Type.STRING, description: '1-2 sentence entry, projected target price, projected % move, and risk execution plan.' },
-              riskWarning: { type: Type.STRING, description: '1 concise sentence identifying main invalidation or regime risk.' },
+      for (const { apiKey, client: ai } of geminiClients) {
+        try {
+          const response = await ai.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents: promptContents,
+            config: {
+              systemInstruction,
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  verdict: { type: Type.STRING, description: '1-2 sentence institutional bias and conviction summary.' },
+                  executionPlan: { type: Type.STRING, description: '1-2 sentence entry, projected target price, projected % move, and risk execution plan.' },
+                  riskWarning: { type: Type.STRING, description: '1 concise sentence identifying main invalidation or regime risk.' },
+                },
+                required: ['verdict', 'executionPlan', 'riskWarning'],
+              },
             },
-            required: ['verdict', 'executionPlan', 'riskWarning'],
-          },
-        },
-      });
+          });
 
-      const parsed = JSON.parse((response.text ?? '{}').trim());
-      if (parsed?.verdict && parsed?.executionPlan && parsed?.riskWarning) {
-        const deskSummary: DeskSummary = {
-          verdict: String(parsed.verdict),
-          executionPlan: String(parsed.executionPlan),
-          riskWarning: String(parsed.riskWarning),
-          source: 'gemini-ai',
-        };
-        return res.json({ deskSummary });
+          const parsed = JSON.parse((response.text ?? '{}').trim());
+          if (parsed?.verdict && parsed?.executionPlan && parsed?.riskWarning) {
+            geminiKeyHealth.markSucceeded(apiKey);
+            const deskSummary: DeskSummary = {
+              verdict: String(parsed.verdict),
+              executionPlan: String(parsed.executionPlan),
+              riskWarning: String(parsed.riskWarning),
+              source: 'gemini-ai',
+            };
+            return res.json({ deskSummary });
+          }
+        } catch (err) {
+          recordGeminiKeyError(apiKey, err);
+        }
       }
       return res.json({ deskSummary: null });
     } catch {
@@ -2908,7 +3038,25 @@ async function startServer() {
       '  - To forget a memory: [[MEMORY_DELETE: match="keyword or ticker"]]\n' +
       '  - To create a price alert (when hit, the app checks live price and automatically sends the official app signal): [[ALERT_CREATE: symbol="NVDA" target="140.00" condition="ABOVE|BELOW|TOUCH" timeframe="15m|1h|4h|1d" holdDays="0|1|5|14" note="optional short reason"]]\n' +
       '  - To cancel an active alert: [[ALERT_CANCEL: symbol="NVDA" target="140.00"]] (omit target to cancel all active alerts for that symbol)\n' +
-      '  Only emit these tags when the user genuinely wants to save/forget something or create/cancel an alert. Do NOT invent tags for casual stock questions. Use exact tickers and numbers.';
+      '  - When the user asks you to generate, create, write, or build a custom indicator (or Pine Script): ALWAYS return concise, valid Pine Script v5 inside a fenced ```pine code block. The app compiles and verifies your script automatically before saving it to My Indicators so the user can toggle it right on their chart.\n' +
+      PINE_ENGINE_SPEC_PROMPT.split('\n').map((line) => `    ${line}`).join('\n') + '\n' +
+      '  Only emit memory/alert tags when the user genuinely wants to save/forget something or create/cancel an alert. Do NOT invent tags for casual stock questions. Use exact tickers and numbers.';
+
+    const rawCustomIndicators: any[] = Array.isArray(req.body?.customIndicators)
+      ? req.body.customIndicators.slice(-8)
+      : [];
+    const userMentionsIndicators = /\b(pine|indicator|script|my\s+indicator|oscillator|overlay|plot|plotshape|barcolor|hline|ema|sma|hma|alma|rsi|macd|vwap|bollinger|keltner|donchian|adx|dmi|mfi|stoch|supertrend|sar|modify|tweak|update|change|add\s+to\s+my)\b/i.test(
+      sanitizedMessages[sanitizedMessages.length - 1]?.content || ''
+    );
+    const customIndicatorsBlock =
+      rawCustomIndicators.length > 0 && userMentionsIndicators
+        ? `User's Saved Custom Pine Indicators (if the user asks to edit, tweak, fix, or add to one of these, start from its exact code and keep its exact title):\n${rawCustomIndicators
+            .map(
+              (ci) =>
+                `- "${String(ci?.title || 'Indicator').slice(0, 60)}" (overlay=${Boolean(ci?.overlay)}, visible=${Boolean(ci?.visible)})\n\`\`\`pine\n${String(ci?.code || '').slice(0, 3000)}\n\`\`\``
+            )
+            .join('\n')}`
+        : '';
 
     const systemPromptParts = [
       asOfBlock ? asOfBlock.trim() : `Current Live Time: ${currentEt.etLabel} (US Market Session: ${currentEt.marketSession})`,
@@ -2935,6 +3083,7 @@ async function startServer() {
       memoryAndAlertsRule,
       aiMemoryBlock ? `\n${aiMemoryBlock}` : '',
       priceAlertsBlock ? `\n${priceAlertsBlock}` : '',
+      customIndicatorsBlock ? `\n${customIndicatorsBlock}` : '',
       compactTelemetryText ? `\nAttached Signal Telemetry (${effectiveTimeframe} ${effectiveTradeStyle}, ${holdDays}d hold, origin=${signalOrigin}):\n${compactTelemetryText}` : '',
       daytradeFeedText ? `\nLive Daytrade Intraday Chart Feed (from app engine, real intraday candles):\n${daytradeFeedText}` : '',
       appChartsText ? `\nApp Open Charts (live data directly from your open Analyzer tabs):\n${appChartsText}` : '',
@@ -2957,6 +3106,265 @@ async function startServer() {
       liveFeedActive,
       liveHeadlinesCount,
     };
+  }
+
+  function extractRawPineFromRepair(rawText: string): string {
+    const trimmed = String(rawText || '').trim();
+    const fenceMatch = trimmed.match(/```(?:pine|pinescript|pine-script)?\s*\n([\s\S]*?)```/i);
+    if (fenceMatch && fenceMatch[1]) return fenceMatch[1].trim();
+    return trimmed.replace(/^`+|`+$/g, '').trim();
+  }
+
+  async function requestPineScriptRepair(
+    brokenCode: string,
+    errorMsg: string,
+    userRequest: string
+  ): Promise<string | null> {
+    const systemInstruction =
+      'You are an expert Pine Script v5 compiler-repair engineer. Fix the broken indicator so it compiles with zero errors and matches the user intent. Output ONLY the raw corrected Pine Script v5 code with no markdown fences and no explanation.\n' +
+      PINE_ENGINE_SPEC_PROMPT;
+    const repairPrompt = [
+      userRequest ? `Original user request: ${userRequest.slice(0, 400)}` : '',
+      `Compiler error to fix: ${errorMsg}`,
+      'Broken Pine Script:',
+      brokenCode,
+      'Return ONLY the corrected, complete Pine Script v5 code starting with //@version=5.',
+    ].filter(Boolean).join('\n\n');
+
+    // Primary: Gemini keys
+    const geminiClients = getGeminiClients();
+    for (const { apiKey: geminiApiKey, client: ai } of geminiClients) {
+      try {
+        const res = await ai.models.generateContent({
+          model: 'gemini-helium',
+          contents: [{ role: 'user', parts: [{ text: repairPrompt }] }],
+          config: {
+            systemInstruction,
+            temperature: 0.08,
+            maxOutputTokens: 2048,
+          },
+        });
+        const text = extractRawPineFromRepair(String(res?.text || ''));
+        if (text && /\b(plot|hline|plotshape)\s*\(/i.test(text)) {
+          geminiKeyHealth.markSucceeded(geminiApiKey);
+          return text;
+        }
+      } catch (err) {
+        recordGeminiKeyError(geminiApiKey, err);
+      }
+    }
+
+    // Failover: XPL keys/models
+    const xplKeys = getXplApiKeyCandidates();
+    const xplModels = getXplCandidateModels();
+    for (let keyIdx = 0; keyIdx < xplKeys.length; keyIdx++) {
+      const apiKey = xplKeys[keyIdx];
+      const hasAlternateKey = keyIdx < xplKeys.length - 1;
+      for (const model of xplModels) {
+        if (isXplModelCachedLocked(apiKey, model)) continue;
+        try {
+          const upstreamRes = await fetchXplChatCompletion(
+            {
+              model,
+              messages: [
+                { role: 'system', content: systemInstruction },
+                { role: 'user', content: repairPrompt },
+              ],
+              max_tokens: 2048,
+              temperature: 0.08,
+            },
+            apiKey,
+            AbortSignal.timeout(model.startsWith('gemma-') ? 35_000 : 18_000),
+            { allowRateLimitRetry: !hasAlternateKey }
+          );
+          if (!upstreamRes.ok) {
+            const rawErr = await upstreamRes.text().catch(() => '');
+            if (isAccountOrAuthKeyError(upstreamRes.status, rawErr)) {
+              recordXplKeyFailure(apiKey, upstreamRes.status, rawErr);
+              break;
+            }
+            if (isXplModelLockedError(rawErr)) {
+              xplLockedModels.set(xplLockCacheKey(apiKey, model), Date.now());
+            }
+            continue;
+          }
+          const envelope: any = await upstreamRes.json().catch(() => null);
+          const text = extractRawPineFromRepair(String(envelope?.choices?.[0]?.message?.content || ''));
+          if (text && /\b(plot|hline|plotshape)\s*\(/i.test(text)) {
+            xplKeyHealth.markSucceeded(apiKey);
+            return text;
+          }
+        } catch {
+          continue;
+        }
+      }
+    }
+
+    return null;
+  }
+
+  async function verifyAndRepairPineScript(
+    rawCode: string,
+    options: {
+      candles?: OHLCV[];
+      userRequest?: string;
+      fallbackTitle?: string;
+      fallbackOverlay?: boolean;
+    } = {}
+  ): Promise<{
+    ok: boolean;
+    code: string;
+    title: string;
+    overlay: boolean;
+    error?: string;
+    repaired: boolean;
+  }> {
+    let check = validatePineScript(
+      rawCode,
+      options.candles,
+      options.fallbackTitle || 'AI Indicator',
+      options.fallbackOverlay
+    );
+    const getIssueMessage = (val: typeof check): string | null => {
+      if (!val.ok) return val.error || 'Compilation error.';
+      const reqIssues = checkIndicatorMatchesRequest(val.result, val.normalizedCode, options.userRequest || '');
+      return reqIssues.length > 0 ? `Requirement mismatch: ${reqIssues.join(' ')}` : null;
+    };
+
+    let lastIssue = getIssueMessage(check);
+    if (!lastIssue) {
+      return {
+        ok: true,
+        code: check.normalizedCode,
+        title: check.result.title,
+        overlay: check.result.overlay,
+        repaired: false,
+      };
+    }
+
+    let currentCode = check.normalizedCode;
+    let bestCompiled = check.ok ? check : null;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const candidate = await requestPineScriptRepair(currentCode, lastIssue, options.userRequest || '');
+      if (!candidate) break;
+      const recheck = validatePineScript(
+        candidate,
+        options.candles,
+        options.fallbackTitle || check.result.title || 'AI Indicator',
+        options.fallbackOverlay
+      );
+      if (recheck.ok) bestCompiled = recheck;
+      const nextIssue = getIssueMessage(recheck);
+      if (!nextIssue) {
+        return {
+          ok: true,
+          code: recheck.normalizedCode,
+          title: recheck.result.title,
+          overlay: recheck.result.overlay,
+          repaired: true,
+        };
+      }
+      currentCode = recheck.normalizedCode;
+      lastIssue = nextIssue;
+      check = recheck;
+    }
+
+    if (bestCompiled) {
+      return {
+        ok: true,
+        code: bestCompiled.normalizedCode,
+        title: bestCompiled.result.title,
+        overlay: bestCompiled.result.overlay,
+        repaired: true,
+      };
+    }
+
+    return {
+      ok: false,
+      code: currentCode,
+      title: check.result.title || options.fallbackTitle || 'AI Indicator',
+      overlay: check.result.overlay,
+      error: lastIssue,
+      repaired: false,
+    };
+  }
+
+  async function verifyAndRepairPineBlocksInMarkdown(
+    markdown: string,
+    userRequest = ''
+  ): Promise<string> {
+    if (!markdown || !markdown.includes('```')) return markdown;
+    const blocks = extractPineScriptsFromMarkdown(markdown);
+    if (blocks.length === 0) return markdown;
+
+    let updated = markdown;
+    for (const block of blocks) {
+      const verified = await verifyAndRepairPineScript(block.code, {
+        userRequest,
+        fallbackTitle: block.title,
+        fallbackOverlay: block.overlay,
+      });
+      if (verified.code !== block.code) {
+        updated = updated.replace(block.code, verified.code);
+      }
+    }
+    return updated;
+  }
+
+  async function verifyAndRepairChartActions(
+    rawActions: any[],
+    rawReply: string,
+    candles: OHLCV[],
+    userPrompt: string
+  ): Promise<{ actions: any[]; reply: string }> {
+    const actions = Array.isArray(rawActions) ? [...rawActions] : [];
+    let reply = String(rawReply || 'Done.');
+    let hadPineAction = false;
+
+    for (let i = 0; i < actions.length; i++) {
+      const act = actions[i];
+      if (!act || act.action !== 'add_pine_indicator' || !act.pineScript) continue;
+      hadPineAction = true;
+      const verified = await verifyAndRepairPineScript(String(act.pineScript), {
+        candles,
+        userRequest: userPrompt,
+        fallbackTitle: act.title || act.label || 'AI Indicator',
+        fallbackOverlay: typeof act.overlay === 'boolean' ? act.overlay : undefined,
+      });
+      actions[i] = {
+        ...act,
+        pineScript: verified.code,
+        title: verified.title,
+        overlay: verified.overlay,
+        pineVerified: verified.ok,
+        ...(verified.error ? { pineError: verified.error } : {}),
+      };
+    }
+
+    if (!hadPineAction && reply.includes('```')) {
+      const extracted = extractPineScriptsFromMarkdown(reply);
+      for (const block of extracted) {
+        const verified = await verifyAndRepairPineScript(block.code, {
+          candles,
+          userRequest: userPrompt,
+          fallbackTitle: block.title,
+          fallbackOverlay: block.overlay,
+        });
+        if (verified.code !== block.code) {
+          reply = reply.replace(block.code, verified.code);
+        }
+        actions.push({
+          action: 'add_pine_indicator',
+          title: verified.title,
+          overlay: verified.overlay,
+          pineScript: verified.code,
+          pineVerified: verified.ok,
+          ...(verified.error ? { pineError: verified.error } : {}),
+        });
+      }
+    }
+
+    return { actions, reply };
   }
 
   app.post('/api/ai/explain/stream', async (req, res) => {
@@ -3026,22 +3434,39 @@ async function startServer() {
       const models = getXplCandidateModels();
       let lastErrMsg = 'Upstream AI gateway request failed.';
 
-      keyLoop: for (const apiKey of apiKeys) {
+      keyLoop: for (let keyIdx = 0; keyIdx < apiKeys.length; keyIdx++) {
+        const apiKey = apiKeys[keyIdx];
+        const hasAlternateKey = keyIdx < apiKeys.length - 1;
+        if (requestAbort.signal.aborted) break;
         for (const model of models) {
-          const upstreamRes = await fetchXplChatCompletion(
-            {
-              model,
-              stream: true,
-              messages: [
-                { role: 'system', content: prepared.systemPrompt },
-                ...prepared.sanitizedMessages,
-              ],
-              max_tokens: 8192,
-              temperature: 0.22,
-            },
-            apiKey,
-            requestAbort.signal
-          );
+          if (requestAbort.signal.aborted) break keyLoop;
+          if (isXplModelCachedLocked(apiKey, model)) continue;
+          const perModelTimeoutMs = model.startsWith('gemma-') ? 55_000 : 22_000;
+          const attemptSignal = makeAttemptAbortSignal(requestAbort.signal, perModelTimeoutMs);
+          let upstreamRes: Response;
+          try {
+            upstreamRes = await fetchXplChatCompletion(
+              {
+                model,
+                stream: true,
+                messages: [
+                  { role: 'system', content: prepared.systemPrompt },
+                  ...prepared.sanitizedMessages,
+                ],
+                max_tokens: 4096,
+                temperature: 0.22,
+              },
+              apiKey,
+              attemptSignal,
+              { allowRateLimitRetry: !hasAlternateKey }
+            );
+          } catch (attemptErr: any) {
+            if (requestAbort.signal.aborted) break keyLoop;
+            lastErrMsg = sanitizeGatewayErrorText(
+              attemptErr?.message || 'Upstream AI gateway request failed.'
+            );
+            continue;
+          }
 
           if (!upstreamRes.ok || !upstreamRes.body) {
             const rawText = await upstreamRes.text().catch(() => '');
@@ -3051,16 +3476,27 @@ async function startServer() {
             } catch {
               parsed = null;
             }
-            const upstreamMsg = parsed?.error?.message || rawText || `Gateway error (${upstreamRes.status})`;
-            lastErrMsg = sanitizeGatewayErrorText(formatXplGatewayError(String(upstreamMsg)));
-            if (upstreamRes.status === 401 || upstreamRes.status === 403) {
+            const upstreamMsg = String(
+              parsed?.error?.message || rawText || `Gateway error (${upstreamRes.status})`
+            );
+            lastErrMsg = sanitizeGatewayErrorText(formatXplGatewayError(upstreamMsg));
+            if (isAccountOrAuthKeyError(upstreamRes.status, upstreamMsg)) {
+              recordXplKeyFailure(apiKey, upstreamRes.status, upstreamMsg);
               continue keyLoop;
             }
+            if (isRateLimitOrQuotaError(upstreamRes.status, upstreamMsg)) {
+              recordXplKeyFailure(apiKey, upstreamRes.status, upstreamMsg);
+              if (hasAlternateKey) continue keyLoop;
+              continue;
+            }
+            if (isXplModelLockedError(upstreamMsg)) {
+              xplLockedModels.set(xplLockCacheKey(apiKey, model), Date.now());
+              continue;
+            }
             const retryable =
-              upstreamRes.status === 402 ||
               upstreamRes.status === 404 ||
-              shouldRetryXplGatewayRequest(upstreamRes.status, String(upstreamMsg));
-            if (!retryable) break keyLoop;
+              shouldRetryXplGatewayRequest(upstreamRes.status, upstreamMsg);
+            if (!retryable) continue keyLoop;
             continue;
           }
 
@@ -3109,15 +3545,22 @@ async function startServer() {
             }
           };
 
-          while (true) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split('\n');
-            buffer = lines.pop() || '';
-            for (const line of lines) {
-              processSseLine(line);
+          try {
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+              const lines = buffer.split('\n');
+              buffer = lines.pop() || '';
+              for (const line of lines) {
+                processSseLine(line);
+              }
             }
+          } catch (streamErr: any) {
+            if (requestAbort.signal.aborted) break keyLoop;
+            lastErrMsg = sanitizeGatewayErrorText(
+              streamErr?.message || 'AI stream interrupted. Trying backup key.'
+            );
           }
 
           if (buffer.trim()) {
@@ -3125,73 +3568,81 @@ async function startServer() {
           }
 
           // Fallback non-streaming retry if SSE completed with empty text
-          if (!fullContent.trim()) {
-            const fallbackRes = await fetchXplChatCompletion(
-              {
-                model,
-                messages: [
-                  { role: 'system', content: prepared.systemPrompt },
-                  ...prepared.sanitizedMessages,
-                ],
-                max_tokens: 8192,
-                temperature: 0.22,
-              },
-              apiKey,
-              requestAbort.signal
-            );
-            if (fallbackRes.ok) {
-              const fallbackJson: any = await fallbackRes.json().catch(() => null);
-              const fallbackReply = String(fallbackJson?.choices?.[0]?.message?.content || '').trim();
-              if (fallbackReply) {
-                fullContent = fallbackReply;
-                writeChunk({ type: 'delta', content: fallbackReply });
+          if (!fullContent.trim() && !requestAbort.signal.aborted) {
+            try {
+              const fallbackRes = await fetchXplChatCompletion(
+                {
+                  model,
+                  messages: [
+                    { role: 'system', content: prepared.systemPrompt },
+                    ...prepared.sanitizedMessages,
+                  ],
+                  max_tokens: 8192,
+                  temperature: 0.22,
+                },
+                apiKey,
+                  makeAttemptAbortSignal(requestAbort.signal, 45_000),
+                  { allowRateLimitRetry: !hasAlternateKey }
+              );
+              if (fallbackRes.ok) {
+                const fallbackJson: any = await fallbackRes.json().catch(() => null);
+                const fallbackReply = String(fallbackJson?.choices?.[0]?.message?.content || '').trim();
+                if (fallbackReply) {
+                  fullContent = fallbackReply;
+                  writeChunk({ type: 'delta', content: fallbackReply });
+                }
+              } else {
+                const fallbackText = await fallbackRes.text().catch(() => '');
+                let fallbackMessage = fallbackText;
+                try {
+                  const parsedError = JSON.parse(fallbackText);
+                  fallbackMessage = String(parsedError?.error?.message || fallbackText);
+                } catch {
+                  // Keep a plain-text gateway error.
+                }
+                if (fallbackMessage) {
+                  lastErrMsg = sanitizeGatewayErrorText(
+                    formatXplGatewayError(fallbackMessage)
+                  );
+                }
+                if (isAccountOrAuthKeyError(fallbackRes.status, fallbackMessage)) {
+                  recordXplKeyFailure(apiKey, fallbackRes.status, fallbackMessage);
+                  continue keyLoop;
+                }
+                if (isRateLimitOrQuotaError(fallbackRes.status, fallbackMessage)) {
+                  recordXplKeyFailure(apiKey, fallbackRes.status, fallbackMessage);
+                  if (hasAlternateKey) continue keyLoop;
+                }
               }
-            } else {
-              const fallbackText = await fallbackRes.text().catch(() => '');
-              let fallbackMessage = fallbackText;
-              try {
-                const parsedError = JSON.parse(fallbackText);
-                fallbackMessage = String(parsedError?.error?.message || fallbackText);
-              } catch {
-                // Keep a plain-text gateway error.
-              }
-              if (fallbackMessage) {
-                lastErrMsg = sanitizeGatewayErrorText(
-                  formatXplGatewayError(fallbackMessage)
-                );
-              }
-              if (fallbackRes.status === 401 || fallbackRes.status === 403) {
-                continue keyLoop;
-              }
+            } catch (fallbackErr: any) {
+              if (requestAbort.signal.aborted) break keyLoop;
+              lastErrMsg = sanitizeGatewayErrorText(
+                fallbackErr?.message || 'AI fallback request failed.'
+              );
+              continue keyLoop;
             }
           }
 
           if (fullContent.trim()) {
-            writeChunk({ type: 'done', model: resolvedModel, content: fullContent.trim() });
+            xplKeyHealth.markSucceeded(apiKey);
+            const lastUserMsg = [...prepared.sanitizedMessages].reverse().find((m) => m.role === 'user')?.content || '';
+            const verifiedContent = await verifyAndRepairPineBlocksInMarkdown(fullContent.trim(), lastUserMsg);
+            writeChunk({ type: 'done', model: resolvedModel, content: verifiedContent });
             return safeEnd();
           }
           lastErrMsg = 'AI model did not return text for that prompt. Please try again.';
         }
       }
 
-      const geminiClient = getGeminiClient();
-      if (geminiClient && !requestAbort.signal.aborted) {
+      const geminiClients = getGeminiClients();
+      for (const { apiKey: geminiApiKey, client: geminiClient } of geminiClients) {
+        if (requestAbort.signal.aborted) break;
         try {
           const geminiModel = 'gemini-helium';
           const geminiContents = prepared.sanitizedMessages.map((m) => ({
             role: m.role === 'assistant' ? 'model' : 'user',
             parts: [{ text: m.content }],
           }));
-          writeChunk({
-            type: 'meta',
-            model: geminiModel,
-            contextLoaded: Boolean(prepared.contextObject),
-            signalOrigin: prepared.signalOrigin,
-            holdDays: prepared.resolvedHoldDays,
-            liveFeedActive: Boolean(prepared.liveFeedActive),
-            liveHeadlinesCount: prepared.liveHeadlinesCount ?? 0,
-            evaluation: req.body?.includeEvaluation ? prepared.contextEvaluation : undefined,
-          });
           const stream = await geminiClient.models.generateContentStream({
             model: geminiModel,
             contents: geminiContents,
@@ -3201,20 +3652,38 @@ async function startServer() {
               maxOutputTokens: 8192,
             },
           });
+          let emittedMeta = false;
           let fullGemini = '';
           for await (const chunk of stream) {
             if (requestAbort.signal.aborted) break;
             const piece = chunk?.text || '';
             if (piece) {
+              if (!emittedMeta) {
+                emittedMeta = true;
+                writeChunk({
+                  type: 'meta',
+                  model: geminiModel,
+                  contextLoaded: Boolean(prepared.contextObject),
+                  signalOrigin: prepared.signalOrigin,
+                  holdDays: prepared.resolvedHoldDays,
+                  liveFeedActive: Boolean(prepared.liveFeedActive),
+                  liveHeadlinesCount: prepared.liveHeadlinesCount ?? 0,
+                  evaluation: req.body?.includeEvaluation ? prepared.contextEvaluation : undefined,
+                });
+              }
               fullGemini += piece;
               writeChunk({ type: 'delta', content: piece });
             }
           }
           if (fullGemini.trim()) {
-            writeChunk({ type: 'done', model: geminiModel, content: fullGemini.trim() });
+            geminiKeyHealth.markSucceeded(geminiApiKey);
+            const lastUserMsg = [...prepared.sanitizedMessages].reverse().find((m) => m.role === 'user')?.content || '';
+            const verifiedContent = await verifyAndRepairPineBlocksInMarkdown(fullGemini.trim(), lastUserMsg);
+            writeChunk({ type: 'done', model: geminiModel, content: verifiedContent });
             return safeEnd();
           }
         } catch (geminiErr: any) {
+          recordGeminiKeyError(geminiApiKey, geminiErr);
           lastErrMsg = sanitizeGatewayErrorText(geminiErr?.message || lastErrMsg);
         }
       }
@@ -3263,24 +3732,42 @@ async function startServer() {
       let lastStatus = 502;
       let lastErrMsg = 'Upstream AI gateway request failed.';
 
-      keyLoop: for (const apiKey of apiKeys) {
+      keyLoop: for (let keyIdx = 0; keyIdx < apiKeys.length; keyIdx++) {
+        const apiKey = apiKeys[keyIdx];
+        const hasAlternateKey = keyIdx < apiKeys.length - 1;
+        if (requestAbort.signal.aborted) break;
         for (let i = 0; i < models.length; i++) {
+          if (requestAbort.signal.aborted) break keyLoop;
           const model = models[i];
-          const upstreamRes = await fetchXplChatCompletion(
-            {
-              model,
-              messages: [
-                { role: 'system', content: prepared.systemPrompt },
-                ...prepared.sanitizedMessages,
-              ],
-              max_tokens: 8192,
-              temperature: 0.22,
-            },
-            apiKey,
-            requestAbort.signal
-          );
+          if (isXplModelCachedLocked(apiKey, model)) continue;
+          let upstreamRes: Response;
+          try {
+            const perModelTimeoutMs = model.startsWith('gemma-') ? 50_000 : 22_000;
+            upstreamRes = await fetchXplChatCompletion(
+              {
+                model,
+                messages: [
+                  { role: 'system', content: prepared.systemPrompt },
+                  ...prepared.sanitizedMessages,
+                ],
+                max_tokens: 4096,
+                temperature: 0.22,
+              },
+              apiKey,
+              makeAttemptAbortSignal(requestAbort.signal, perModelTimeoutMs),
+              { allowRateLimitRetry: !hasAlternateKey }
+            );
+          } catch (attemptErr: any) {
+            if (requestAbort.signal.aborted) break keyLoop;
+            lastStatus = 502;
+            const msg = String(attemptErr?.message || '');
+            lastErrMsg = /timeout|aborted/i.test(msg)
+              ? 'AI took too long to respond. Please try again.'
+              : sanitizeGatewayErrorText(msg || 'Upstream AI gateway request failed.');
+            continue;
+          }
 
-          const rawText = await upstreamRes.text();
+          const rawText = await upstreamRes.text().catch(() => '');
           let parsed: any = null;
           try {
             parsed = JSON.parse(rawText);
@@ -3291,8 +3778,11 @@ async function startServer() {
           if (upstreamRes.ok) {
             const reply = String(parsed?.choices?.[0]?.message?.content || '').trim();
             if (reply) {
+              xplKeyHealth.markSucceeded(apiKey);
+              const lastUserMsg = [...prepared.sanitizedMessages].reverse().find((m) => m.role === 'user')?.content || '';
+              const verifiedReply = await verifyAndRepairPineBlocksInMarkdown(reply, lastUserMsg);
               return res.json({
-                reply,
+                reply: verifiedReply,
                 model: String(parsed?.model || model),
                 contextLoaded: Boolean(prepared.contextObject),
                 signalOrigin: prepared.signalOrigin,
@@ -3305,25 +3795,40 @@ async function startServer() {
             lastStatus = 502;
             lastErrMsg = 'AI model did not return text for that prompt. Please try again.';
           } else {
-            lastStatus = upstreamRes.status === 401 || upstreamRes.status === 403 ? 502 : upstreamRes.status;
-            const upstreamMsg = parsed?.error?.message || rawText || `Gateway error (${upstreamRes.status})`;
-            lastErrMsg = sanitizeGatewayErrorText(formatXplGatewayError(String(upstreamMsg)));
-            if (upstreamRes.status === 401 || upstreamRes.status === 403) {
+            const upstreamMsg = String(
+              parsed?.error?.message || rawText || `Gateway error (${upstreamRes.status})`
+            );
+            lastErrMsg = sanitizeGatewayErrorText(formatXplGatewayError(upstreamMsg));
+            if (isAccountOrAuthKeyError(upstreamRes.status, upstreamMsg)) {
+              recordXplKeyFailure(apiKey, upstreamRes.status, upstreamMsg);
+              lastStatus = 502;
               continue keyLoop;
             }
+            if (isRateLimitOrQuotaError(upstreamRes.status, upstreamMsg)) {
+              recordXplKeyFailure(apiKey, upstreamRes.status, upstreamMsg);
+              lastStatus = upstreamRes.status;
+              if (hasAlternateKey) continue keyLoop;
+              continue;
+            }
+            if (isXplModelLockedError(upstreamMsg)) {
+              xplLockedModels.set(xplLockCacheKey(apiKey, model), Date.now());
+              lastStatus = 502;
+              continue;
+            }
+            lastStatus = upstreamRes.status;
             const retryable =
-              upstreamRes.status === 402 ||
               upstreamRes.status === 404 ||
-              shouldRetryXplGatewayRequest(upstreamRes.status, String(upstreamMsg));
+              shouldRetryXplGatewayRequest(upstreamRes.status, upstreamMsg);
             if (!retryable) {
-              break keyLoop;
+              continue;
             }
           }
         }
       }
 
-      const geminiClient = getGeminiClient();
-      if (geminiClient && !requestAbort.signal.aborted) {
+      const geminiClients = getGeminiClients();
+      for (const { apiKey: geminiApiKey, client: geminiClient } of geminiClients) {
+        if (requestAbort.signal.aborted) break;
         try {
           const geminiModel = 'gemini-helium';
           const geminiContents = prepared.sanitizedMessages.map((m) => ({
@@ -3341,8 +3846,11 @@ async function startServer() {
           });
           const reply = String(response?.text || '').trim();
           if (reply) {
+            geminiKeyHealth.markSucceeded(geminiApiKey);
+            const lastUserMsg = [...prepared.sanitizedMessages].reverse().find((m) => m.role === 'user')?.content || '';
+            const verifiedReply = await verifyAndRepairPineBlocksInMarkdown(reply, lastUserMsg);
             return res.json({
-              reply,
+              reply: verifiedReply,
               model: geminiModel,
               contextLoaded: Boolean(prepared.contextObject),
               signalOrigin: prepared.signalOrigin,
@@ -3353,6 +3861,7 @@ async function startServer() {
             });
           }
         } catch (geminiErr: any) {
+          recordGeminiKeyError(geminiApiKey, geminiErr);
           lastErrMsg = sanitizeGatewayErrorText(geminiErr?.message || lastErrMsg);
         }
       }
@@ -3374,8 +3883,8 @@ async function startServer() {
   // API Route: Transcribe recorded microphone audio via gemini-3.5-transcribe (v1beta Interactions API)
   app.post('/api/ai/transcribe', async (req, res) => {
     try {
-      const audioAi = getAudioGeminiClient();
-      if (!audioAi) {
+      const audioClients = getAudioGeminiClients();
+      if (audioClients.length === 0) {
         return res.status(503).json({
           error: 'Speech transcription service is not configured.',
         });
@@ -3398,30 +3907,40 @@ async function startServer() {
         'Domain context: US stock market trading, technical analysis, and financial news. Common terms and tickers include AAPL, NVDA, TSLA, MSFT, AMZN, META, GOOGL, AMD, PLTR, CRWV, IONQ, SMCI, MSTR, SOUN, RGTI, QBTS, COIN, HOOD, SOFI, SPY, QQQ, RSI, MACD, EMA, SMA, VWAP, ATR, ADX, P/E, EPS, Fibonacci, Strong Buy, Strong Sell, crossover, bullish, bearish, breakout, pullback, screener, analyzer, stop loss, take profit, projected gain, min gain, 5-day, 14-day, 15-minute, 4-hour, hold days, market cap, earnings.' +
         (rawHint ? ` Currently open stock context: ${rawHint}.` : '');
 
-      const interaction: any = await audioAi.interactions.create({
-        model: 'gemini-3.5-transcribe',
-        input: [
-          {
-            type: 'audio',
-            data: rawAudio,
-            mime_type: safeMime,
-          },
-          {
-            type: 'text',
-            text:
-              `Transcribe the exact spoken words from this audio clip accurately. Pay special attention to stock ticker symbols (format spelled-out tickers in uppercase like NVDA, AAPL, CRWV, QQQ) and numbers/percentages (e.g. 25%, 14 days). ${domainHint} Return ONLY the plain transcript text with no quotes, no commentary, no timestamps, and no preamble. If no intelligible speech is present, return an empty string.`,
-          },
-        ],
-        store: false,
-      });
+      let lastErrMsg = 'Failed to transcribe audio.';
+      for (const { apiKey, client: audioAi } of audioClients) {
+        try {
+          const interaction: any = await audioAi.interactions.create({
+            model: 'gemini-3.5-transcribe',
+            input: [
+              {
+                type: 'audio',
+                data: rawAudio,
+                mime_type: safeMime,
+              },
+              {
+                type: 'text',
+                text:
+                  `Transcribe the exact spoken words from this audio clip accurately. Pay special attention to stock ticker symbols (format spelled-out tickers in uppercase like NVDA, AAPL, CRWV, QQQ) and numbers/percentages (e.g. 25%, 14 days). ${domainHint} Return ONLY the plain transcript text with no quotes, no commentary, no timestamps, and no preamble. If no intelligible speech is present, return an empty string.`,
+              },
+            ],
+            store: false,
+          });
 
-      const transcript = String(interaction?.output_text || '')
-        .trim()
-        .replace(/^["'`]+|["'`]+$/g, '')
-        .trim();
-      return res.json({ text: transcript });
+          geminiKeyHealth.markSucceeded(apiKey);
+          const transcript = String(interaction?.output_text || '')
+            .trim()
+            .replace(/^["'`]+|["'`]+$/g, '')
+            .trim();
+          return res.json({ text: transcript });
+        } catch (err: any) {
+          recordGeminiKeyError(apiKey, err);
+          lastErrMsg = sanitizeGatewayErrorText(err?.message ? String(err.message) : lastErrMsg);
+        }
+      }
+      return res.status(502).json({ error: lastErrMsg });
     } catch (err: any) {
-      const msg = err?.message ? String(err.message) : 'Failed to transcribe audio.';
+      const msg = sanitizeGatewayErrorText(err?.message ? String(err.message) : 'Failed to transcribe audio.');
       return res.status(502).json({ error: msg });
     }
   });
@@ -3434,8 +3953,11 @@ async function startServer() {
     }
     const clippedText = rawText.slice(0, 4000);
     const requestedVoice = typeof req.body?.voice === 'string' ? req.body.voice.trim() : '';
-    const audioAi = getAudioGeminiClient();
-    if (!audioAi) {
+    const audioClients = getAudioGeminiClients();
+    const allowedVoices = new Set(['Charon', 'Orus', 'Fenrir', 'Rasalgethi', 'Schedar']);
+    const voice = allowedVoices.has(requestedVoice) ? requestedVoice : STUDIO_TTS_VOICE;
+
+    const sendNeuralFallback = async () => {
       try {
         const result = await synthesizeNeuralMaleMp3(clippedText, requestedVoice);
         res.setHeader('Content-Type', 'audio/mpeg');
@@ -3446,9 +3968,11 @@ async function startServer() {
       } catch (err: any) {
         return res.status(502).json({ error: err?.message || 'Neural voice synthesis failed.' });
       }
+    };
+
+    if (audioClients.length === 0) {
+      return sendNeuralFallback();
     }
-    const allowedVoices = new Set(['Charon', 'Orus', 'Fenrir', 'Rasalgethi', 'Schedar']);
-    const voice = allowedVoices.has(requestedVoice) ? requestedVoice : STUDIO_TTS_VOICE;
 
     let clientClosed = false;
     const onClose = () => {
@@ -3462,77 +3986,88 @@ async function startServer() {
     let bytesSent = 0;
 
     try {
-      const stream: any = await audioAi.interactions.create({
-        model: STUDIO_TTS_MODEL,
-        input: [
-          {
-            type: 'text',
-            text: clippedText,
-            annotations: [
+      for (const { apiKey, client: audioAi } of audioClients) {
+        if (clientClosed) break;
+        try {
+          const stream: any = await audioAi.interactions.create({
+            model: STUDIO_TTS_MODEL,
+            input: [
               {
-                type: 'speech_metadata',
-                style: STUDIO_TTS_STYLE,
+                type: 'text',
+                text: clippedText,
+                annotations: [
+                  {
+                    type: 'speech_metadata',
+                    style: STUDIO_TTS_STYLE,
+                  },
+                ],
               },
             ],
-          },
-        ],
-        response_format: { type: 'audio' },
-        generation_config: {
-          speech_config: [
-            {
-              language: 'en-US',
-              voice,
+            response_format: { type: 'audio' },
+            generation_config: {
+              speech_config: [
+                {
+                  language: 'en-US',
+                  voice,
+                },
+              ],
             },
-          ],
-        },
-        stream: true,
-        store: false,
-      });
+            stream: true,
+            store: false,
+          });
 
-      for await (const event of stream) {
-        if (clientClosed) break;
-        const evType = event?.event_type || event?.type;
-        if (evType === 'step.delta' && event?.delta?.type === 'audio' && event?.delta?.data) {
-          const pcmChunk = Buffer.from(event.delta.data, 'base64');
-          if (!pcmChunk.length) continue;
-          if (!headersSent) {
-            headersSent = true;
-            const sr = Number(event?.delta?.sample_rate) || 24000;
-            res.setHeader('Content-Type', 'application/octet-stream');
-            res.setHeader('X-Audio-Sample-Rate', String(sr));
-            res.setHeader('X-Audio-Voice', voice);
-            res.setHeader('Cache-Control', 'no-cache, no-transform');
-            res.setHeader('X-Accel-Buffering', 'no');
-            res.flushHeaders?.();
+          for await (const event of stream) {
+            if (clientClosed) break;
+            const evType = event?.event_type || event?.type;
+            if (evType === 'step.delta' && event?.delta?.type === 'audio' && event?.delta?.data) {
+              const pcmChunk = Buffer.from(event.delta.data, 'base64');
+              if (!pcmChunk.length) continue;
+              if (!headersSent) {
+                headersSent = true;
+                const sr = Number(event?.delta?.sample_rate) || 24000;
+                res.setHeader('Content-Type', 'application/octet-stream');
+                res.setHeader('X-Audio-Sample-Rate', String(sr));
+                res.setHeader('X-Audio-Voice', voice);
+                res.setHeader('Cache-Control', 'no-cache, no-transform');
+                res.setHeader('X-Accel-Buffering', 'no');
+                res.flushHeaders?.();
+              }
+              bytesSent += pcmChunk.length;
+              if (!res.write(pcmChunk)) {
+                await new Promise<void>((resolve) => {
+                  const done = () => resolve();
+                  res.once('drain', done);
+                  res.once('close', done);
+                });
+              }
+            }
           }
-          bytesSent += pcmChunk.length;
-          if (!res.write(pcmChunk)) {
-            await new Promise<void>((resolve) => {
-              const done = () => resolve();
-              res.once('drain', done);
-              res.once('close', done);
-            });
+
+          if (clientClosed) return;
+          if (headersSent && bytesSent > 0) {
+            geminiKeyHealth.markSucceeded(apiKey);
+            res.end();
+            return;
           }
+          // Empty audio stream before sending headers: try next API key
+        } catch (err: any) {
+          recordGeminiKeyError(apiKey, err);
+          if (headersSent) {
+            if (!clientClosed) {
+              try {
+                res.end();
+              } catch {
+                // ignore
+              }
+            }
+            return;
+          }
+          // Headers not sent yet — automatically fail over to next key
         }
       }
 
-      if (!clientClosed) {
-        if (!headersSent || bytesSent === 0) {
-          return res.status(502).json({ error: 'Voice synthesis returned no audio.' });
-        }
-        res.end();
-      }
-    } catch (err: any) {
-      if (!clientClosed) {
-        const msg = err?.message ? String(err.message) : 'Failed to stream speech audio.';
-        if (!headersSent) {
-          return res.status(502).json({ error: msg });
-        }
-        try {
-          res.end();
-        } catch {
-          // ignore
-        }
+      if (!clientClosed && !headersSent) {
+        await sendNeuralFallback();
       }
     } finally {
       res.off('close', onClose);
@@ -3548,13 +4083,12 @@ async function startServer() {
       }
       const clippedText = rawText.slice(0, 4000);
       const requestedVoice = typeof req.body?.voice === 'string' ? req.body.voice.trim() : '';
-      const audioAi = getAudioGeminiClient();
+      const audioClients = getAudioGeminiClients();
+      const allowedVoices = new Set(['Charon', 'Orus', 'Fenrir', 'Rasalgethi', 'Schedar']);
+      const voice = allowedVoices.has(requestedVoice) ? requestedVoice : STUDIO_TTS_VOICE;
 
-      if (audioAi) {
+      for (const { apiKey, client: audioAi } of audioClients) {
         try {
-          const allowedVoices = new Set(['Charon', 'Orus', 'Fenrir', 'Rasalgethi', 'Schedar']);
-          const voice = allowedVoices.has(requestedVoice) ? requestedVoice : STUDIO_TTS_VOICE;
-
           const interaction: any = await audioAi.interactions.create({
             model: STUDIO_TTS_MODEL,
             input: [
@@ -3583,6 +4117,7 @@ async function startServer() {
 
           const audio = interaction?.output_audio;
           if (audio?.data) {
+            geminiKeyHealth.markSucceeded(apiKey);
             return res.json({
               audioBase64: audio.data,
               mimeType: audio.mime_type || 'audio/wav',
@@ -3591,7 +4126,8 @@ async function startServer() {
             });
           }
         } catch (geminiErr: any) {
-          console.warn('Gemini TTS failed, falling back to neural male voice:', geminiErr?.message || geminiErr);
+          recordGeminiKeyError(apiKey, geminiErr);
+          console.warn('Gemini TTS key failed, trying next key/fallback:', sanitizeGatewayErrorText(String(geminiErr?.message || geminiErr)));
         }
       }
 
@@ -3603,7 +4139,7 @@ async function startServer() {
         provider: 'neural-male',
       });
     } catch (err: any) {
-      const msg = err?.message ? String(err.message) : 'Failed to synthesize speech audio.';
+      const msg = sanitizeGatewayErrorText(err?.message ? String(err.message) : 'Failed to synthesize speech audio.');
       return res.status(502).json({ error: msg });
     }
   });
@@ -3753,6 +4289,8 @@ async function startServer() {
       const symbol = normalizeSymbol(rawSymbol, market);
       const { candles: rawCandles, dataSource } = await getMarketCandlesWithMeta(symbol, market, timeframe, {
         asOfMs: parsedAsOf.asOfMs,
+        bypassCache: req.query.fresh === '1',
+        includePrePost: req.query.ext === '1' && timeframe !== '1d',
       });
       const candles =
         parsedAsOf.asOfMs != null
@@ -3762,6 +4300,407 @@ async function startServer() {
       return res.json({ symbol, market, timeframe, dataSource, asOf: parsedAsOf.asOfMs, candles });
     } catch (err: any) {
       return res.status(500).json({ error: err.message || 'Error fetching candles' });
+    }
+  });
+
+  interface ChartLiveQuotePayload {
+    symbol: string;
+    price: number | null;
+    prevClose: number | null;
+    change: number | null;
+    changePct: number | null;
+    volume: number | null;
+    timestampSec: number;
+    marketState: string | null;
+    regularStartSec: number | null;
+    regularEndSec: number | null;
+    preStartSec: number | null;
+    preEndSec: number | null;
+    postStartSec: number | null;
+    postEndSec: number | null;
+    regularPrice: number | null;
+    regularChange: number | null;
+    regularChangePct: number | null;
+    preMarketPrice: number | null;
+    preMarketChange: number | null;
+    preMarketChangePct: number | null;
+    postMarketPrice: number | null;
+    postMarketChange: number | null;
+    postMarketChangePct: number | null;
+    companyName: string | null;
+    exchange: string | null;
+    currency: string | null;
+  }
+
+  // Short-lived cache for fast live chart quote polling (prevents upstream throttling while staying real-time)
+  const chartLiveQuoteCache = new Map<string, { fetchedAt: number; payload: ChartLiveQuotePayload }>();
+
+  const nyClockFmt = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York',
+    hourCycle: 'h23',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+
+  function classifyUsMarketSession(unixSec: number): 'PRE' | 'REG' | 'POST' {
+    const parts = nyClockFmt.formatToParts(new Date(unixSec * 1000));
+    const hh = Number(parts.find((p) => p.type === 'hour')?.value ?? 0);
+    const mm = Number(parts.find((p) => p.type === 'minute')?.value ?? 0);
+    const mins = (hh % 24) * 60 + mm;
+    if (mins >= 240 && mins < 570) return 'PRE';
+    if (mins >= 570 && mins < 960) return 'REG';
+    return 'POST';
+  }
+
+  async function fetchChartLiveQuotePayload(symbol: string): Promise<ChartLiveQuotePayload> {
+    const nowMs = Date.now();
+    const cached = chartLiveQuoteCache.get(symbol);
+    if (cached && nowMs - cached.fetchedAt < 500) {
+      return cached.payload;
+    }
+
+    let price: number | null = null;
+    let regularPrice: number | null = null;
+    let prevClose: number | null = null;
+    let volume: number | null = null;
+    let timestampSec = Math.floor(nowMs / 1000);
+    let marketState: string | null = null;
+    let regularStartSec: number | null = null;
+    let regularEndSec: number | null = null;
+    let preStartSec: number | null = null;
+    let preEndSec: number | null = null;
+    let postStartSec: number | null = null;
+    let postEndSec: number | null = null;
+    let preMarketPrice: number | null = null;
+    let postMarketPrice: number | null = null;
+    let companyName: string | null = null;
+    let exchange: string | null = null;
+    let currency: string | null = null;
+
+    try {
+      const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
+        symbol
+      )}?range=1d&interval=1m&includePrePost=true`;
+      const yRes = await fetch(url, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(3000),
+      });
+      if (yRes.ok) {
+        const yJson: any = await yRes.json();
+        const result = yJson?.chart?.result?.[0];
+        const meta = result?.meta;
+        if (meta && typeof meta === 'object') {
+          const p = Number(meta.regularMarketPrice);
+          if (Number.isFinite(p) && p > 0) {
+            price = p;
+            regularPrice = p;
+          }
+          const pc = Number(meta.chartPreviousClose ?? meta.previousClose);
+          if (Number.isFinite(pc) && pc > 0) prevClose = pc;
+          const v = Number(meta.regularMarketVolume);
+          if (Number.isFinite(v) && v >= 0) volume = v;
+          const ts = Number(meta.regularMarketTime);
+          if (Number.isFinite(ts) && ts > 0) timestampSec = Math.floor(ts);
+          const rawName = meta.longName || meta.shortName;
+          if (typeof rawName === 'string' && rawName.trim()) {
+            companyName = rawName.trim().slice(0, 60);
+          }
+          const rawEx = meta.fullExchangeName || meta.exchangeName;
+          if (typeof rawEx === 'string' && rawEx.trim()) {
+            const upper = rawEx.trim().toUpperCase();
+            exchange = upper.includes('NASDAQ')
+              ? 'NASDAQ'
+              : upper.includes('NYSE')
+              ? 'NYSE'
+              : upper.includes('AMEX') || upper.includes('ARCA')
+              ? 'NYSE ARCA'
+              : rawEx.trim().slice(0, 16);
+          }
+          if (typeof meta.currency === 'string' && meta.currency.trim()) {
+            currency = meta.currency.trim().toUpperCase().slice(0, 8);
+          }
+
+          const regPeriod = meta.currentTradingPeriod?.regular;
+          const prePeriod = meta.currentTradingPeriod?.pre;
+          const postPeriod = meta.currentTradingPeriod?.post;
+          if (regPeriod && Number.isFinite(Number(regPeriod.start)) && Number.isFinite(Number(regPeriod.end))) {
+            regularStartSec = Math.floor(Number(regPeriod.start));
+            regularEndSec = Math.floor(Number(regPeriod.end));
+          }
+          if (prePeriod && Number.isFinite(Number(prePeriod.start)) && Number.isFinite(Number(prePeriod.end))) {
+            preStartSec = Math.floor(Number(prePeriod.start));
+            preEndSec = Math.floor(Number(prePeriod.end));
+          }
+          if (postPeriod && Number.isFinite(Number(postPeriod.start)) && Number.isFinite(Number(postPeriod.end))) {
+            postStartSec = Math.floor(Number(postPeriod.start));
+            postEndSec = Math.floor(Number(postPeriod.end));
+          }
+
+          const nowSec = Math.floor(nowMs / 1000);
+          if (regularStartSec !== null && regularEndSec !== null && nowSec >= regularStartSec && nowSec < regularEndSec) {
+            marketState = 'REGULAR';
+          } else if (preStartSec !== null && preEndSec !== null && nowSec >= preStartSec && nowSec < preEndSec) {
+            marketState = 'PRE';
+          } else if (postStartSec !== null && postEndSec !== null && nowSec >= postStartSec && nowSec < postEndSec) {
+            marketState = 'POST';
+          } else if (typeof meta.marketState === 'string') {
+            marketState = meta.marketState.toUpperCase();
+          } else {
+            marketState = 'CLOSED';
+          }
+
+          // Extract latest pre-market & post-market prints directly from Yahoo 1m extended-hours bars
+          const closes: unknown[] = Array.isArray(result?.indicators?.quote?.[0]?.close)
+            ? result.indicators.quote[0].close
+            : [];
+          const times: unknown[] = Array.isArray(result?.timestamp) ? result.timestamp : [];
+          let latestPreTs = 0;
+          let latestPostTs = 0;
+          for (let i = Math.min(closes.length, times.length) - 1; i >= 0; i--) {
+            const c = Number(closes[i]);
+            const t = Number(times[i]);
+            if (!Number.isFinite(c) || c <= 0 || !Number.isFinite(t)) continue;
+            const sec = Math.floor(t);
+            if (postMarketPrice === null && postStartSec !== null && postEndSec !== null && sec >= postStartSec && sec <= postEndSec) {
+              postMarketPrice = c;
+              latestPostTs = sec;
+            } else if (preMarketPrice === null && preStartSec !== null && preEndSec !== null && sec >= preStartSec && sec < preEndSec) {
+              preMarketPrice = c;
+              latestPreTs = sec;
+            }
+            if (postMarketPrice !== null && preMarketPrice !== null) break;
+          }
+
+          if (meta.preMarketPrice !== undefined && Number.isFinite(Number(meta.preMarketPrice)) && Number(meta.preMarketPrice) > 0 && preMarketPrice === null) {
+            preMarketPrice = Number(meta.preMarketPrice);
+          }
+          if (meta.postMarketPrice !== undefined && Number.isFinite(Number(meta.postMarketPrice)) && Number(meta.postMarketPrice) > 0 && postMarketPrice === null) {
+            postMarketPrice = Number(meta.postMarketPrice);
+          }
+
+          // Reflect the active extended-hours print on the live line while preserving regularPrice separately
+          if (marketState === 'POST' && postMarketPrice !== null) {
+            price = postMarketPrice;
+            if (latestPostTs > timestampSec) timestampSec = latestPostTs;
+          } else if (marketState === 'PRE' && preMarketPrice !== null) {
+            price = preMarketPrice;
+            if (latestPreTs > timestampSec) timestampSec = latestPreTs;
+          } else if ((marketState === 'CLOSED' || marketState === 'POSTPOST') && postMarketPrice !== null) {
+            price = postMarketPrice;
+            if (latestPostTs > timestampSec) timestampSec = latestPostTs;
+          }
+        }
+      }
+    } catch {
+      // Fallback below
+    }
+
+    if (price === null) {
+      const sparkMap = await fetchLiveQuotesBatch([symbol], null).catch(() => new Map());
+      const q = sparkMap.get(symbol);
+      if (q && typeof q.price === 'number' && q.price > 0) {
+        price = q.price;
+        regularPrice = q.price;
+        if (typeof q.netChange === 'number' && Number.isFinite(q.netChange)) {
+          prevClose = q.price - q.netChange;
+        }
+      }
+    }
+
+    const diffFrom = (val: number | null, base: number | null) => ({
+      change: val !== null && base !== null && base > 0 ? Number((val - base).toFixed(4)) : null,
+      changePct: val !== null && base !== null && base > 0 ? Number((((val - base) / base) * 100).toFixed(2)) : null,
+    });
+
+    const regularDiff = diffFrom(regularPrice, prevClose);
+    const preDiff = diffFrom(preMarketPrice, prevClose);
+    const postDiff = diffFrom(postMarketPrice, regularPrice ?? prevClose);
+    const liveDiff = diffFrom(price, prevClose);
+
+    const payload: ChartLiveQuotePayload = {
+      symbol,
+      price,
+      prevClose,
+      change: liveDiff.change,
+      changePct: liveDiff.changePct,
+      volume,
+      timestampSec,
+      marketState,
+      regularStartSec,
+      regularEndSec,
+      preStartSec,
+      preEndSec,
+      postStartSec,
+      postEndSec,
+      regularPrice,
+      regularChange: regularDiff.change,
+      regularChangePct: regularDiff.changePct,
+      preMarketPrice,
+      preMarketChange: preDiff.change,
+      preMarketChangePct: preDiff.changePct,
+      postMarketPrice,
+      postMarketChange: postDiff.change,
+      postMarketChangePct: postDiff.changePct,
+      companyName,
+      exchange,
+      currency,
+    };
+    chartLiveQuoteCache.set(symbol, { fetchedAt: nowMs, payload });
+    if (chartLiveQuoteCache.size > 200) {
+      const oldest = chartLiveQuoteCache.keys().next().value;
+      if (oldest !== undefined) chartLiveQuoteCache.delete(oldest);
+    }
+    return payload;
+  }
+
+  // API Route: Real-time quote tick for TradingView chart live price line, candle updates, session breakdown & countdown
+  app.get('/api/chart/live-quote', async (req, res) => {
+    try {
+      const rawSym = String(req.query.symbol || '').trim().toUpperCase().replace(/^\$/, '');
+      if (!rawSym || !/^[A-Z0-9.\-]{1,12}$/.test(rawSym)) {
+        return res.status(400).json({ error: 'Valid ticker symbol is required.' });
+      }
+      const symbol = normalizeSymbol(rawSym, 'stocks');
+      const payload = await fetchChartLiveQuotePayload(symbol);
+      return res.json(payload);
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Error fetching live quote' });
+    }
+  });
+
+  // API Route: Yahoo Finance-style Stock Checking lookup
+  app.get('/api/check/quote', async (req, res) => {
+    try {
+      const rawSym = String(req.query.symbol || '').trim().toUpperCase().replace(/^\$/, '');
+      if (!rawSym || !/^[A-Z0-9.\-^=]{1,16}$/.test(rawSym)) {
+        return res.status(400).json({ error: 'Please enter a valid ticker symbol (e.g. AAPL, NVDA, SPY, ^GSPC).' });
+      }
+      const range = normalizeCheckRange(req.query.range);
+      const data = await fetchStockCheckFull(rawSym, range);
+      if (!data) {
+        return res.status(404).json({ error: `No market quote found for "${rawSym}". Check the ticker symbol and try again.` });
+      }
+      return res.json(data);
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to load stock quote.' });
+    }
+  });
+
+  // API Route: Fast range-switch chart series for Checking tab (including custom from/to dates)
+  app.get('/api/check/chart', async (req, res) => {
+    try {
+      const rawSym = String(req.query.symbol || '').trim().toUpperCase().replace(/^\$/, '');
+      if (!rawSym || !/^[A-Z0-9.\-^=]{1,16}$/.test(rawSym)) {
+        return res.status(400).json({ error: 'Valid ticker symbol is required.' });
+      }
+      const rawRange = String(req.query.range || '').toLowerCase();
+      if (rawRange === 'custom' || (req.query.from && req.query.to)) {
+        const parsedDates = parseCustomRangeDates(req.query.from, req.query.to);
+        if (!parsedDates) {
+          return res.status(400).json({ error: 'Enter a valid start and end date (YYYY-MM-DD, start before end).' });
+        }
+        const chart = await fetchStockCheckCustomChart(rawSym, parsedDates.fromDate, parsedDates.toDate);
+        if (!chart) {
+          return res.status(404).json({ error: `No chart data found for "${rawSym}" between ${parsedDates.fromDate} and ${parsedDates.toDate}.` });
+        }
+        return res.json(chart);
+      }
+      const range = normalizeCheckRange(req.query.range);
+      const chart = await fetchStockCheckChart(rawSym, range);
+      if (!chart) {
+        return res.status(404).json({ error: `Chart data unavailable for "${rawSym}".` });
+      }
+      return res.json(chart);
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to load chart range.' });
+    }
+  });
+
+  // API Route: Live symbol & company autocomplete for Checking tab
+  app.get('/api/check/search', async (req, res) => {
+    try {
+      const q = String(req.query.q || '').trim().slice(0, 64);
+      if (!q) return res.json({ items: [] });
+      const items = await searchStockCheckSymbols(q);
+      return res.json({ items });
+    } catch {
+      return res.json({ items: [] });
+    }
+  });
+
+  // API Route: Real-time SSE live price feed with movements for Checking tab
+  app.get('/api/check/stream', async (req, res) => {
+    const rawSym = String(req.query.symbol || '').trim().toUpperCase().replace(/^\$/, '');
+    if (!rawSym || !/^[A-Z0-9.\-^=]{1,16}$/.test(rawSym)) {
+      return res.status(400).json({ error: 'Valid ticker symbol is required.' });
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    let closed = false;
+    let inFlight = false;
+
+    const sendEvent = (eventName: string, payload: unknown) => {
+      if (closed || res.writableEnded) return;
+      res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    const pushTick = async () => {
+      if (closed || inFlight) return;
+      inFlight = true;
+      try {
+        const tick = await fetchStockCheckLiveTick(rawSym);
+        if (tick) {
+          sendEvent('tick', tick);
+        }
+      } catch {
+        // transient upstream errors are retried on the next cycle
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    // Push immediate first tick on connect, then stream updates every 2.5s
+    void pushTick();
+    const tickTimer = setInterval(() => {
+      void pushTick();
+    }, 2500);
+    const keepAliveTimer = setInterval(() => {
+      if (!closed && !res.writableEnded) {
+        res.write(': keepalive\n\n');
+      }
+    }, 15_000);
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(tickTimer);
+      clearInterval(keepAliveTimer);
+    };
+
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+  });
+
+  // API Route: Multi-source stock news search for News tab
+  app.get('/api/news/search', async (req, res) => {
+    try {
+      const rawSym = String(req.query.symbol || '').trim().toUpperCase().replace(/^\$/, '');
+      if (!rawSym || !/^[A-Z0-9.\-^=]{1,16}$/.test(rawSym)) {
+        return res.status(400).json({ error: 'Please enter a valid stock ticker symbol (e.g. AAPL, NVDA, TSLA).' });
+      }
+      const hours = normalizeNewsLookbackHours(req.query.hours);
+      const data = await fetchStockNewsSearch(rawSym, hours);
+      return res.json(data);
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to load stock news.' });
     }
   });
 
@@ -3879,8 +4818,8 @@ async function startServer() {
 
   // API Route: Optional Gemini Fundamental Equity Research Thesis
   app.post('/api/fundamental/ai-thesis', async (req, res) => {
-    const ai = getGeminiClient();
-    if (!ai) {
+    const geminiClients = getGeminiClients();
+    if (geminiClients.length === 0) {
       return res.json({ thesis: null });
     }
     try {
@@ -3920,42 +4859,57 @@ async function startServer() {
         },
       };
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: `Write an institutional fundamental equity research thesis strictly grounded in the audited metrics below. Do not invent any numbers.\n${JSON.stringify(snapshot)}`,
-        config: {
-          systemInstruction:
-            'You are a senior institutional fundamental equity analyst. Be crisp, objective, and grounded strictly in provided financial metrics.',
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              verdict: { type: Type.STRING, description: 'One of: STRONG BUY CANDIDATE, BUY CANDIDATE, NEUTRAL, WEAK, AVOID' },
-              headline: { type: Type.STRING },
-              biggestStrengths: { type: Type.ARRAY, items: { type: Type.STRING } },
-              biggestWeaknesses: { type: Type.ARRAY, items: { type: Type.STRING } },
-              financialHealthAssessment: { type: Type.STRING },
-              earningsSustainability: { type: Type.STRING },
-              valuationVerdict: { type: Type.STRING },
-              competitiveAdvantage: { type: Type.STRING },
-              keyRisks: { type: Type.ARRAY, items: { type: Type.STRING } },
+      let parsed: any = null;
+      for (const { apiKey, client: ai } of geminiClients) {
+        try {
+          const response = await ai.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents: `Write an institutional fundamental equity research thesis strictly grounded in the audited metrics below. Do not invent any numbers.\n${JSON.stringify(snapshot)}`,
+            config: {
+              systemInstruction:
+                'You are a senior institutional fundamental equity analyst. Be crisp, objective, and grounded strictly in provided financial metrics.',
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  verdict: { type: Type.STRING, description: 'One of: STRONG BUY CANDIDATE, BUY CANDIDATE, NEUTRAL, WEAK, AVOID' },
+                  headline: { type: Type.STRING },
+                  biggestStrengths: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  biggestWeaknesses: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  financialHealthAssessment: { type: Type.STRING },
+                  earningsSustainability: { type: Type.STRING },
+                  valuationVerdict: { type: Type.STRING },
+                  competitiveAdvantage: { type: Type.STRING },
+                  keyRisks: { type: Type.ARRAY, items: { type: Type.STRING } },
+                },
+                required: [
+                  'verdict',
+                  'headline',
+                  'biggestStrengths',
+                  'biggestWeaknesses',
+                  'financialHealthAssessment',
+                  'earningsSustainability',
+                  'valuationVerdict',
+                  'competitiveAdvantage',
+                  'keyRisks',
+                ],
+              },
             },
-            required: [
-              'verdict',
-              'headline',
-              'biggestStrengths',
-              'biggestWeaknesses',
-              'financialHealthAssessment',
-              'earningsSustainability',
-              'valuationVerdict',
-              'competitiveAdvantage',
-              'keyRisks',
-            ],
-          },
-        },
-      });
+          });
+          const candidate = JSON.parse((response.text ?? '{}').trim());
+          if (candidate && Object.keys(candidate).length > 0) {
+            geminiKeyHealth.markSucceeded(apiKey);
+            parsed = candidate;
+            break;
+          }
+        } catch (err) {
+          recordGeminiKeyError(apiKey, err);
+        }
+      }
 
-      const parsed = JSON.parse((response.text ?? '{}').trim());
+      if (!parsed) {
+        return res.json({ thesis: null });
+      }
       const allowedVerdicts = new Set<FundamentalVerdict>([
         'STRONG BUY CANDIDATE',
         'BUY CANDIDATE',
@@ -4093,6 +5047,960 @@ async function startServer() {
     }
   });
 
+  // API Route: Streaming Unified Regular Screener (Fundamental + Technical, NDJSON)
+  app.post('/api/regular-screener/stream', async (req, res) => {
+    req.setTimeout?.(0);
+    res.setTimeout?.(0);
+    res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const abortController = new AbortController();
+    let clientClosed = false;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        clientClosed = true;
+        abortController.abort();
+      }
+    });
+
+    let lastWriteAt = Date.now();
+    let latestAnalyzed = 0;
+    let latestTotal = 0;
+    let latestMatches = 0;
+
+    const writeEvent = (payload: unknown) => {
+      if (clientClosed || res.writableEnded || res.destroyed) return;
+      try {
+        lastWriteAt = Date.now();
+        res.write(`${JSON.stringify(payload)}\n`);
+      } catch {
+        clientClosed = true;
+        abortController.abort();
+      }
+    };
+
+    const heartbeatTimer = setInterval(() => {
+      if (clientClosed || res.writableEnded || res.destroyed) return;
+      if (Date.now() - lastWriteAt >= 1400) {
+        writeEvent({
+          type: 'heartbeat',
+          analyzed: latestAnalyzed,
+          total: latestTotal,
+          matches: latestMatches,
+        });
+      }
+    }, 1500);
+
+    try {
+      const body = req.body || {};
+      const numOrNull = (v: unknown): number | null => {
+        if (v === null || v === undefined || v === '') return null;
+        const n = Number(v);
+        return Number.isFinite(n) ? n : null;
+      };
+      const customTickers = Array.isArray(body.customTickers)
+        ? body.customTickers.map((t: unknown) => String(t || '').trim().toUpperCase()).filter(Boolean)
+        : typeof body.tickers === 'string' && body.tickers.trim()
+        ? body.tickers.split(/[\s,;]+/).map((t: string) => t.trim().toUpperCase()).filter(Boolean)
+        : undefined;
+
+      const filters = {
+        ...body,
+        customTickers,
+        minPrice: numOrNull(body.minPrice),
+        maxPrice: numOrNull(body.maxPrice),
+        minAvgVolume: numOrNull(body.minAvgVolume),
+        minRelVol: numOrNull(body.minRelVol),
+        minChange1dPct: numOrNull(body.minChange1dPct),
+        maxChange1dPct: numOrNull(body.maxChange1dPct),
+        minFundScore: numOrNull(body.minFundScore),
+        maxFundScore: numOrNull(body.maxFundScore),
+        minPe: numOrNull(body.minPe),
+        maxPe: numOrNull(body.maxPe),
+        maxForwardPe: numOrNull(body.maxForwardPe),
+        maxPeg: numOrNull(body.maxPeg),
+        maxPs: numOrNull(body.maxPs),
+        maxPb: numOrNull(body.maxPb),
+        minDividendYieldPct: numOrNull(body.minDividendYieldPct),
+        minRevenueGrowthPct: numOrNull(body.minRevenueGrowthPct),
+        minEpsGrowthPct: numOrNull(body.minEpsGrowthPct),
+        minGrossMarginPct: numOrNull(body.minGrossMarginPct),
+        minOperatingMarginPct: numOrNull(body.minOperatingMarginPct),
+        minProfitMarginPct: numOrNull(body.minProfitMarginPct),
+        minRoePct: numOrNull(body.minRoePct),
+        minRoicPct: numOrNull(body.minRoicPct),
+        maxDebtToEquity: numOrNull(body.maxDebtToEquity),
+        maxDebtToEbitda: numOrNull(body.maxDebtToEbitda),
+        minCurrentRatio: numOrNull(body.minCurrentRatio),
+        minRsi: numOrNull(body.minRsi),
+        maxRsi: numOrNull(body.maxRsi),
+        minAdx: numOrNull(body.minAdx),
+        maxAdx: numOrNull(body.maxAdx),
+        maxDist52wHighPct: numOrNull(body.maxDist52wHighPct),
+        maxDist52wLowPct: numOrNull(body.maxDist52wLowPct),
+        minVolatilityRating: numOrNull(body.minVolatilityRating),
+        maxVolatilityRating: numOrNull(body.maxVolatilityRating),
+        minDollarVolume: numOrNull(body.minDollarVolume),
+        minChange5dPct: numOrNull(body.minChange5dPct),
+        maxChange5dPct: numOrNull(body.maxChange5dPct),
+        minChange21dPct: numOrNull(body.minChange21dPct),
+        minChange63dPct: numOrNull(body.minChange63dPct),
+        minChange252dPct: numOrNull(body.minChange252dPct),
+        maxEvToEbitda: numOrNull(body.maxEvToEbitda),
+        maxEvToFcf: numOrNull(body.maxEvToFcf),
+        minFcfYieldPct: numOrNull(body.minFcfYieldPct),
+        minEarningsYieldPct: numOrNull(body.minEarningsYieldPct),
+        minAnalystUpsidePct: numOrNull(body.minAnalystUpsidePct),
+        minRevenueCagr5YPct: numOrNull(body.minRevenueCagr5YPct),
+        minEpsCagr5YPct: numOrNull(body.minEpsCagr5YPct),
+        minForwardEpsGrowthPct: numOrNull(body.minForwardEpsGrowthPct),
+        minFcfGrowthYoYPct: numOrNull(body.minFcfGrowthYoYPct),
+        minEarningsSurprisePct: numOrNull(body.minEarningsSurprisePct),
+        minEbitdaMarginPct: numOrNull(body.minEbitdaMarginPct),
+        minFcfMarginPct: numOrNull(body.minFcfMarginPct),
+        minRoaPct: numOrNull(body.minRoaPct),
+        minQuickRatio: numOrNull(body.minQuickRatio),
+        minInterestCoverage: numOrNull(body.minInterestCoverage),
+        minInsiderOwnPct: numOrNull(body.minInsiderOwnPct),
+        minInstOwnPct: numOrNull(body.minInstOwnPct),
+        maxShareDilutionPct: numOrNull(body.maxShareDilutionPct),
+        minRsi7: numOrNull(body.minRsi7),
+        maxRsi7: numOrNull(body.maxRsi7),
+        minStochK: numOrNull(body.minStochK),
+        maxStochK: numOrNull(body.maxStochK),
+        minStochRsiK: numOrNull(body.minStochRsiK),
+        maxStochRsiK: numOrNull(body.maxStochRsiK),
+        minCci: numOrNull(body.minCci),
+        maxCci: numOrNull(body.maxCci),
+        minWilliamsR: numOrNull(body.minWilliamsR),
+        maxWilliamsR: numOrNull(body.maxWilliamsR),
+        minMfi: numOrNull(body.minMfi),
+        maxMfi: numOrNull(body.maxMfi),
+        minUo: numOrNull(body.minUo),
+        maxUo: numOrNull(body.maxUo),
+        minCmo: numOrNull(body.minCmo),
+        maxCmo: numOrNull(body.maxCmo),
+        minRoc10: numOrNull(body.minRoc10),
+        maxRoc10: numOrNull(body.maxRoc10),
+        minAroonOsc: numOrNull(body.minAroonOsc),
+        maxAroonOsc: numOrNull(body.maxAroonOsc),
+        minCmf: numOrNull(body.minCmf),
+        maxCmf: numOrNull(body.maxCmf),
+        minAtrPct: numOrNull(body.minAtrPct),
+        maxAtrPct: numOrNull(body.maxAtrPct),
+        minHistVol: numOrNull(body.minHistVol),
+        maxHistVol: numOrNull(body.maxHistVol),
+        maxBbWidthPct: numOrNull(body.maxBbWidthPct),
+        customFilters: sanitizeCustomFilters(body.customFilters),
+        maxAnalyze: numOrNull(body.maxAnalyze) ?? undefined,
+        startOffset: numOrNull(body.startOffset) ?? undefined,
+        chunkMs: numOrNull(body.chunkMs) ?? undefined,
+      };
+
+      let initSent = false;
+      writeEvent({ type: 'heartbeat', analyzed: filters.startOffset ?? 0, total: 0, matches: 0 });
+
+      const results = await runRegularScreener(
+        filters,
+        (analyzed, total, matches, newRows, universeSource) => {
+          latestAnalyzed = analyzed;
+          latestTotal = total;
+          latestMatches = matches;
+          if (!initSent) {
+            initSent = true;
+            writeEvent({ type: 'init', analyzed, total, universeSource });
+          }
+          if (analyzed > 0 || (newRows && newRows.length > 0)) {
+            writeEvent({ type: 'progress', analyzed, total, matches, newRows: newRows || [] });
+          }
+        },
+        abortController.signal
+      );
+
+      const hasMore =
+        !abortController.signal.aborted && latestTotal > 0 && latestAnalyzed < latestTotal;
+      writeEvent({
+        type: 'done',
+        count: results.length,
+        analyzed: latestAnalyzed,
+        total: latestTotal,
+        nextOffset: latestAnalyzed,
+        hasMore,
+        aborted: abortController.signal.aborted,
+      });
+    } catch (err: any) {
+      console.error('Error in /api/regular-screener/stream:', err);
+      writeEvent({ type: 'error', error: err.message || 'Regular screener failed' });
+    } finally {
+      clearInterval(heartbeatTimer);
+      if (!res.writableEnded && !res.destroyed) {
+        try {
+          res.end();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
+
+  // API Route: TradingView Chart AI Drawing Assistant (Gemini Interactions API)
+  app.post('/api/chart-ai', async (req, res) => {
+    try {
+      const geminiClients = getGeminiClients();
+      const xplKeys = getXplApiKeyCandidates();
+      if (geminiClients.length === 0 && xplKeys.length === 0) {
+        return res.status(503).json({
+          error: 'Chart AI is not configured on this server. Add GEMINI_API_KEY or XPL_API_KEY in Settings > Secrets.',
+        });
+      }
+
+      const body = req.body || {};
+      const symbol = String(body.symbol || 'AAPL').trim().toUpperCase().slice(0, 16);
+      const timeframe = String(body.timeframe || '1d').slice(0, 8);
+      const prompt = String(body.prompt || '').trim();
+      if (!prompt) {
+        return res.status(400).json({ error: 'Prompt is required.' });
+      }
+
+      const rawRange =
+        body.selectedRange &&
+        typeof body.selectedRange === 'object' &&
+        Number.isFinite(Number(body.selectedRange.fromTime)) &&
+        Number.isFinite(Number(body.selectedRange.toTime))
+          ? {
+              fromTime: Math.min(Number(body.selectedRange.fromTime), Number(body.selectedRange.toTime)),
+              toTime: Math.max(Number(body.selectedRange.fromTime), Number(body.selectedRange.toTime)),
+              fromLabel:
+                typeof body.selectedRange.fromLabel === 'string'
+                  ? body.selectedRange.fromLabel.slice(0, 48)
+                  : undefined,
+              toLabel:
+                typeof body.selectedRange.toLabel === 'string'
+                  ? body.selectedRange.toLabel.slice(0, 48)
+                  : undefined,
+            }
+          : null;
+
+      const rawCandles = Array.isArray(body.candles) ? body.candles : [];
+      const maxBars = rawRange ? 250 : 160;
+      const candles: Array<{ t: number; o: number; h: number; l: number; c: number; v: number }> = rawCandles
+        .slice(-maxBars)
+        .filter(
+          (c: any) =>
+            c &&
+            Number.isFinite(Number(c.open)) &&
+            Number.isFinite(Number(c.high)) &&
+            Number.isFinite(Number(c.low)) &&
+            Number.isFinite(Number(c.close))
+        )
+        .map((c: any) => ({
+          t: Number(c.time),
+          o: Number(Number(c.open).toFixed(4)),
+          h: Number(Number(c.high).toFixed(4)),
+          l: Number(Number(c.low).toFixed(4)),
+          c: Number(Number(c.close).toFixed(4)),
+          v: Math.round(Number(c.volume) || 0),
+        }));
+
+      if (candles.length < 5) {
+        return res.status(400).json({ error: 'Not enough candle data loaded to draw on this chart.' });
+      }
+
+      const toSec = (t: number) => (t > 1e12 ? Math.floor(t / 1000) : Math.floor(t));
+      const fmtBarDate = (t: number) => new Date(toSec(t) * 1000).toISOString().slice(0, 16).replace('T', ' ');
+      const selectedRangeMeta = rawRange
+        ? {
+            fromTime: toSec(candles[0].t),
+            toTime: toSec(candles[candles.length - 1].t),
+            barCount: candles.length,
+            fromLabel: rawRange.fromLabel || fmtBarDate(candles[0].t),
+            toLabel: rawRange.toLabel || fmtBarDate(candles[candles.length - 1].t),
+          }
+        : null;
+
+      // Compute compact swing highs/lows so Gemini picks exact bar indices & prices cleanly
+      const swingHighs: Array<{ idx: number; date: string; price: number }> = [];
+      const swingLows: Array<{ idx: number; date: string; price: number }> = [];
+      const win = Math.max(2, Math.min(5, Math.floor(candles.length / 22)));
+      for (let i = win; i < candles.length - win; i++) {
+        let isHigh = true;
+        let isLow = true;
+        for (let j = i - win; j <= i + win; j++) {
+          if (j === i) continue;
+          if (candles[j].h >= candles[i].h) isHigh = false;
+          if (candles[j].l <= candles[i].l) isLow = false;
+        }
+        const date = new Date(toSec(candles[i].t) * 1000).toISOString().slice(0, 16);
+        if (isHigh) swingHighs.push({ idx: i, date, price: candles[i].h });
+        if (isLow) swingLows.push({ idx: i, date, price: candles[i].l });
+      }
+
+      const first = candles[0];
+      const last = candles[candles.length - 1];
+      let rangeHigh = -Infinity;
+      let rangeHighIdx = 0;
+      let rangeLow = Infinity;
+      let rangeLowIdx = 0;
+      let totalVol = 0;
+      for (let i = 0; i < candles.length; i++) {
+        if (candles[i].h > rangeHigh) {
+          rangeHigh = candles[i].h;
+          rangeHighIdx = i;
+        }
+        if (candles[i].l < rangeLow) {
+          rangeLow = candles[i].l;
+          rangeLowIdx = i;
+        }
+        totalVol += candles[i].v;
+      }
+      const rangeChange = last.c - first.o;
+      const rangeChangePct = first.o > 0 ? (rangeChange / first.o) * 100 : 0;
+      const avgVol = candles.length > 0 ? Math.round(totalVol / candles.length) : 0;
+
+      const isIntradayTf = timeframe !== '1d';
+      const sessionRanges: Record<'PRE' | 'REG' | 'POST', { count: number; high: number; low: number; lastClose: number | null }> = {
+        PRE: { count: 0, high: -Infinity, low: Infinity, lastClose: null },
+        REG: { count: 0, high: -Infinity, low: Infinity, lastClose: null },
+        POST: { count: 0, high: -Infinity, low: Infinity, lastClose: null },
+      };
+
+      // Choose bar indices to display: when a range is selected, span evenly from start (idx 0) to end so the AI sees the entire selected window!
+      const barIndices: number[] = [];
+      if (selectedRangeMeta && candles.length > 42) {
+        const targetCount = 42;
+        const step = (candles.length - 1) / (targetCount - 1);
+        const picked = new Set<number>([0, rangeHighIdx, rangeLowIdx, candles.length - 1]);
+        for (let k = 0; k < targetCount; k++) picked.add(Math.round(k * step));
+        barIndices.push(...Array.from(picked).sort((a, b) => a - b));
+      } else {
+        const startIdx = selectedRangeMeta ? 0 : Math.max(0, candles.length - 30);
+        for (let i = startIdx; i < candles.length; i++) barIndices.push(i);
+      }
+
+      if (isIntradayTf) {
+        const scanStart = selectedRangeMeta ? 0 : Math.max(0, candles.length - 30);
+        for (let i = scanStart; i < candles.length; i++) {
+          const c = candles[i];
+          const sess = classifyUsMarketSession(toSec(c.t));
+          const bucket = sessionRanges[sess];
+          bucket.count += 1;
+          if (c.h > bucket.high) bucket.high = c.h;
+          if (c.l < bucket.low) bucket.low = c.l;
+          bucket.lastClose = c.c;
+        }
+      }
+
+      const compactBars = barIndices
+        .map((globalIdx) => {
+          const c = candles[globalIdx];
+          const sec = toSec(c.t);
+          const sess = isIntradayTf ? classifyUsMarketSession(sec) : null;
+          const d = new Date(sec * 1000).toISOString().slice(0, 16).replace('T', ' ');
+          return `${globalIdx}|${d}${sess ? `[${sess}]` : ''}|O:${c.o} H:${c.h} L:${c.l} C:${c.c} V:${c.v}`;
+        })
+        .join('\n');
+
+      const selectedRangeSummary = selectedRangeMeta
+        ? [
+            `USER-SELECTED FOCUS RANGE (STRICT SCOPE): ${selectedRangeMeta.fromLabel} -> ${selectedRangeMeta.toLabel} (${selectedRangeMeta.barCount} bars, indices 0 to ${candles.length - 1})`,
+            `Start Bar [0]: ${fmtBarDate(first.t)} Open ${first.o} Close ${first.c}`,
+            `End Bar [${candles.length - 1}]: ${fmtBarDate(last.t)} Open ${last.o} Close ${last.c}`,
+            `Range Move: ${rangeChange >= 0 ? '+' : ''}${rangeChange.toFixed(2)} (${rangeChangePct >= 0 ? '+' : ''}${rangeChangePct.toFixed(2)}%)`,
+            `Range High: ${rangeHigh} at idx ${rangeHighIdx} (${fmtBarDate(candles[rangeHighIdx].t)}) | Range Low: ${rangeLow} at idx ${rangeLowIdx} (${fmtBarDate(candles[rangeLowIdx].t)})`,
+            `Avg Volume in Range: ${avgVol.toLocaleString()}`,
+          ].join('\n')
+        : '';
+
+      // Run session quote & authoritative app signal lookup in parallel (reuse fresh client snapshot for 0ms wait)
+      const clientSession =
+        body.sessionContext &&
+        typeof body.sessionContext === 'object' &&
+        Number.isFinite(Number(body.sessionContext.timestampSec)) &&
+        Math.floor(Date.now() / 1000) - Number(body.sessionContext.timestampSec) < 90
+          ? (body.sessionContext as ChartLiveQuotePayload)
+          : null;
+
+      const validChartTfs = new Set<Timeframe>(['1m', '5m', '15m', '30m', '1h', '4h', '1d']);
+      const evalTf: Timeframe = validChartTfs.has(timeframe as Timeframe) ? (timeframe as Timeframe) : '1d';
+      const evalStyle: TradeStyle = ['1m', '5m', '15m', '30m', '1h'].includes(evalTf) ? 'daytrade' : 'swing';
+
+      const [fetchedSession, appEval] = await Promise.all([
+        clientSession
+          ? Promise.resolve(clientSession)
+          : withTimeout(fetchChartLiveQuotePayload(symbol).catch(() => null), 1500, null),
+        withTimeout(
+          evaluateAssetCached(symbol, 'stocks', undefined, evalTf, evalStyle, null, undefined).catch(() => null),
+          6000,
+          null
+        ),
+      ]);
+
+      const sessionSnapshot: ChartLiveQuotePayload | null =
+        fetchedSession || (body.sessionContext && typeof body.sessionContext === 'object' ? (body.sessionContext as ChartLiveQuotePayload) : null);
+      const fmtDelta = (chg: number | null | undefined, pct: number | null | undefined) => {
+        if (typeof chg !== 'number' || typeof pct !== 'number') return 'n/a';
+        const sign = chg >= 0 ? '+' : '';
+        return `${sign}${chg.toFixed(2)} (${sign}${pct.toFixed(2)}%)`;
+      };
+      const sessionBreakdownText = sessionSnapshot
+        ? [
+            `Market State: ${sessionSnapshot.marketState || 'UNKNOWN'}`,
+            sessionSnapshot.prevClose != null ? `Prev Close: $${sessionSnapshot.prevClose.toFixed(2)}` : null,
+            sessionSnapshot.regularPrice != null
+              ? `Regular Session (09:30-16:00 ET): $${sessionSnapshot.regularPrice.toFixed(2)} | vs Prev Close: ${fmtDelta(sessionSnapshot.regularChange, sessionSnapshot.regularChangePct)}`
+              : null,
+            sessionSnapshot.preMarketPrice != null
+              ? `Pre-Market (04:00-09:30 ET): $${sessionSnapshot.preMarketPrice.toFixed(2)} | vs Prev Close: ${fmtDelta(sessionSnapshot.preMarketChange, sessionSnapshot.preMarketChangePct)}`
+              : null,
+            sessionSnapshot.postMarketPrice != null
+              ? `Post-Market (16:00-20:00 ET): $${sessionSnapshot.postMarketPrice.toFixed(2)} | vs Regular Close: ${fmtDelta(sessionSnapshot.postMarketChange, sessionSnapshot.postMarketChangePct)}`
+              : null,
+            isIntradayTf && sessionRanges.PRE.count > 0
+              ? `Chart Pre-Market Bars Range: Low $${sessionRanges.PRE.low.toFixed(2)} - High $${sessionRanges.PRE.high.toFixed(2)} (${sessionRanges.PRE.count} bars)`
+              : null,
+            isIntradayTf && sessionRanges.REG.count > 0
+              ? `Chart Regular Bars Range: Low $${sessionRanges.REG.low.toFixed(2)} - High $${sessionRanges.REG.high.toFixed(2)} (${sessionRanges.REG.count} bars)`
+              : null,
+            isIntradayTf && sessionRanges.POST.count > 0
+              ? `Chart Post-Market Bars Range: Low $${sessionRanges.POST.low.toFixed(2)} - High $${sessionRanges.POST.high.toFixed(2)} (${sessionRanges.POST.count} bars)`
+              : null,
+          ]
+            .filter(Boolean)
+            .join('\n')
+        : '';
+
+      const existingDrawings = Array.isArray(body.existingDrawings) ? body.existingDrawings : [];
+      const activeIndicators = body.activeIndicators && typeof body.activeIndicators === 'object' ? body.activeIndicators : {};
+      const history = Array.isArray(body.history)
+        ? body.history.slice(-6).map((h: any) => `${h.role === 'user' ? 'User' : 'AI'}: ${String(h.content || '').slice(0, 220)}`).join('\n')
+        : '';
+
+      let appSignalJson = '';
+      try {
+        if (appEval) {
+          const leanAppEval = {
+            signal: appEval.signal,
+            score: appEval.score,
+            grade: appEval.grade,
+            confidence: appEval.confidence,
+            setupType: appEval.setupType,
+            regime: appEval.regime,
+            htfBias: appEval.htfBias,
+            price: appEval.price,
+            entryZone: appEval.entryZone,
+            stopLoss: appEval.stopLoss,
+            takeProfit: appEval.takeProfit,
+            takeProfit2: appEval.takeProfit2,
+            riskReward: appEval.riskReward,
+            rsi: Number.isFinite(appEval.rsi) ? Number(appEval.rsi.toFixed(1)) : appEval.rsi,
+            atr: appEval.atr,
+            vwap: appEval.vwap,
+            relVol: appEval.relVol,
+            nearestSupport: appEval.marketStructure?.nearestSupport ?? null,
+            nearestResistance: appEval.marketStructure?.nearestResistance ?? null,
+            pattern: appEval.marketStructure?.activeChartPattern ?? null,
+            poc: appEval.vp?.POC ?? null,
+            vah: appEval.vp?.VAH ?? null,
+            val: appEval.vp?.VAL ?? null,
+            fibHigh: appEval.fib?.high ?? null,
+            fibLow: appEval.fib?.low ?? null,
+            buyProb: appEval.probabilities?.buyProbability ?? null,
+            sellProb: appEval.probabilities?.sellProbability ?? null,
+            noTradeProb: appEval.probabilities?.noTradeProbability ?? null,
+          };
+          appSignalJson = JSON.stringify(leanAppEval);
+        } else if (
+          body.signalContext &&
+          typeof body.signalContext === 'object' &&
+          String(body.signalContext.symbol || '').toUpperCase() === symbol
+        ) {
+          const sanitizedCtx = sanitizeClientSignalContext(body.signalContext);
+          if (sanitizedCtx) appSignalJson = JSON.stringify(sanitizedCtx);
+        }
+      } catch {
+        // Proceed with candle data if evaluation formatting fails
+      }
+
+      const roundSignalPrice = (v: number): number =>
+        Number(v.toFixed(Math.abs(v) >= 1 ? 2 : 4));
+
+      const appDirection: 'long' | 'short' | 'neutral' = appEval
+        ? String(appEval.signal || '').toUpperCase().includes('BUY')
+          ? 'long'
+          : String(appEval.signal || '').toUpperCase().includes('SELL')
+          ? 'short'
+          : 'neutral'
+        : 'neutral';
+
+      const appEntryPrice = appEval
+        ? appEval.entryZone &&
+          Number.isFinite(appEval.entryZone.low) &&
+          Number.isFinite(appEval.entryZone.high) &&
+          appEval.entryZone.low > 0 &&
+          appEval.entryZone.high > 0
+          ? roundSignalPrice((appEval.entryZone.low + appEval.entryZone.high) / 2)
+          : Number.isFinite(appEval.price) && appEval.price > 0
+          ? roundSignalPrice(appEval.price)
+          : last.c
+        : last.c;
+
+      const appSignalSummary = appEval
+        ? {
+            signal: appEval.signal,
+            confidence: appEval.confidence,
+            grade: appEval.grade,
+            score: appEval.score,
+            direction: appDirection,
+            entryPrice: appEntryPrice,
+            entryZone: appEval.entryZone ?? null,
+            stopLoss:
+              typeof appEval.stopLoss === 'number' && Number.isFinite(appEval.stopLoss) && appEval.stopLoss > 0
+                ? roundSignalPrice(appEval.stopLoss)
+                : null,
+            takeProfit:
+              typeof appEval.takeProfit === 'number' && Number.isFinite(appEval.takeProfit) && appEval.takeProfit > 0
+                ? roundSignalPrice(appEval.takeProfit)
+                : null,
+            takeProfit2:
+              typeof appEval.takeProfit2 === 'number' && Number.isFinite(appEval.takeProfit2) && appEval.takeProfit2 > 0
+                ? roundSignalPrice(appEval.takeProfit2)
+                : null,
+            riskReward:
+              typeof appEval.riskReward === 'number' && Number.isFinite(appEval.riskReward)
+                ? Number(appEval.riskReward.toFixed(2))
+                : null,
+            timeframe: appEval.timeframe,
+            setupType: appEval.setupType,
+          }
+        : null;
+
+      const hasExplicitCustomPriceOverride = (text: string): boolean => {
+        if (/\b(custom|my own|manual)\b/i.test(text)) return true;
+        return /\b(?:entry|enter|sl|stop\s*loss|stop|tp|take\s*profit|target)\s*(?:at|@|:|=)?\s*\$?\d+(?:\.\d+)?/i.test(text);
+      };
+
+      const isValidLevelsForDirection = (
+        dir: 'long' | 'short',
+        entry: number,
+        sl: number | null,
+        tp: number | null
+      ): sl is number => {
+        if (sl === null || tp === null || entry <= 0) return false;
+        return dir === 'long' ? sl < entry && entry < tp : tp < entry && entry < sl;
+      };
+
+      const enforceAppSignalOnChartActions = (rawActions: any[]): any[] => {
+        const list = Array.isArray(rawActions) ? rawActions.map((a) => ({ ...a })) : [];
+        if (!appSignalSummary) return list;
+
+        const customPrices = hasExplicitCustomPriceOverride(prompt);
+        const appLabel = `${appSignalSummary.signal} · ${appSignalSummary.confidence}% (${appSignalSummary.grade})`;
+        const validAppLong = isValidLevelsForDirection(
+          'long',
+          appSignalSummary.entryPrice,
+          appSignalSummary.stopLoss,
+          appSignalSummary.takeProfit
+        );
+        const validAppShort = isValidLevelsForDirection(
+          'short',
+          appSignalSummary.entryPrice,
+          appSignalSummary.stopLoss,
+          appSignalSummary.takeProfit
+        );
+
+        let hasPositionAction = false;
+        let hasTp2Line = false;
+
+        for (const a of list) {
+          if (a.action === 'add_horizontal_line' && /tp\s*2|max target/i.test(String(a.label || a.text || ''))) {
+            hasTp2Line = true;
+          }
+          if (a.action === 'add_position_long' || a.action === 'add_position_short') {
+            hasPositionAction = true;
+            if (!customPrices) {
+              const targetDir: 'long' | 'short' =
+                appSignalSummary.direction === 'long'
+                  ? 'long'
+                  : appSignalSummary.direction === 'short'
+                  ? 'short'
+                  : a.action === 'add_position_long'
+                  ? 'long'
+                  : 'short';
+              a.action = targetDir === 'long' ? 'add_position_long' : 'add_position_short';
+              a.entryPrice = appSignalSummary.entryPrice;
+              if (targetDir === 'long' && validAppLong) {
+                a.stopLoss = appSignalSummary.stopLoss;
+                a.takeProfit = appSignalSummary.takeProfit;
+              } else if (targetDir === 'short' && validAppShort) {
+                a.stopLoss = appSignalSummary.stopLoss;
+                a.takeProfit = appSignalSummary.takeProfit;
+              }
+              a.entryIndex = Number.isFinite(a.entryIndex) ? a.entryIndex : Math.max(0, candles.length - 1);
+              a.endIndex =
+                Number.isFinite(a.endIndex) && Number(a.endIndex) > Number(a.entryIndex) + 4
+                  ? a.endIndex
+                  : candles.length + 14;
+              a.label = appLabel;
+            }
+            continue;
+          }
+          if (
+            a.action === 'add_marker' &&
+            !customPrices &&
+            /\b(signal|buy|sell|hold|wait|entry|setup|app|long|short)\b/i.test(String(a.text || a.label || ''))
+          ) {
+            const isBuy = appSignalSummary.direction === 'long';
+            const isSell = appSignalSummary.direction === 'short';
+            a.text = `${appSignalSummary.signal} ${appSignalSummary.confidence}%`;
+            a.color = isBuy ? '#089981' : isSell ? '#F23645' : '#F59E0B';
+            a.markerPosition = isBuy ? 'belowBar' : 'aboveBar';
+            a.markerShape = isBuy ? 'arrowUp' : isSell ? 'arrowDown' : 'circle';
+          }
+        }
+
+        const asksForPositionOrSetup =
+          /\b(position|setup|trade|signal|tp|sl|stop\s*loss|take\s*profit|target|entry|long|short|app\s+signal)\b/i.test(prompt);
+        const asksForTp2 = /\b(tp\s*2|second target|max target|targets|full setup)\b/i.test(prompt);
+
+        if (!customPrices && asksForPositionOrSetup && !hasPositionAction) {
+          if (appSignalSummary.direction === 'long' && validAppLong) {
+            list.push({
+              action: 'add_position_long',
+              entryIndex: Math.max(0, candles.length - 1),
+              endIndex: candles.length + 14,
+              entryPrice: appSignalSummary.entryPrice,
+              stopLoss: appSignalSummary.stopLoss,
+              takeProfit: appSignalSummary.takeProfit,
+              label: appLabel,
+            });
+          } else if (appSignalSummary.direction === 'short' && validAppShort) {
+            list.push({
+              action: 'add_position_short',
+              entryIndex: Math.max(0, candles.length - 1),
+              endIndex: candles.length + 14,
+              entryPrice: appSignalSummary.entryPrice,
+              stopLoss: appSignalSummary.stopLoss,
+              takeProfit: appSignalSummary.takeProfit,
+              label: appLabel,
+            });
+          }
+        }
+
+        if (!customPrices && asksForTp2 && appSignalSummary.takeProfit2 && !hasTp2Line) {
+          list.push({
+            action: 'add_horizontal_line',
+            price: appSignalSummary.takeProfit2,
+            label: `TP2 (App) $${appSignalSummary.takeProfit2.toFixed(2)}`,
+            color: '#06B6D4',
+            lineStyle: 'dashed',
+          });
+        }
+
+        return list;
+      };
+
+      const wantsPineGuide = /\b(pine|indicator|script|oscillator|ema|sma|wma|rma|vwma|hma|alma|keltner|donchian|stoch|cci|obv|atr|bollinger|bb|vwap|supertrend|sar|mfi|adx|dmi|wpr|cmo|tsi|pivot|rsi|macd|barcolor|cross|moving average|custom|generate|create|build|make|modify|tweak|update|edit)\b/i.test(prompt);
+      const pineGuideSection = wantsPineGuide
+        ? `- For add_pine_indicator: Whenever the user asks to generate, create, build, make, add, modify, tweak, or update a custom indicator, ALWAYS emit action "add_pine_indicator" with "title", "overlay" (true for price-scale, false for oscillator), and accurate, compilable Pine Script v5 in "pineScript" that matches EVERY requested parameter, condition, signal, threshold, color, candle coloring, and plot style. If they ask to modify one of the Custom Pine Indicators listed below, start from its exact existing code and keep its exact title so it updates in place:\n${PINE_ENGINE_SPEC_PROMPT}`
+        : `- For add_pine_indicator (only if user asks for a custom indicator): provide title, overlay boolean, and concise valid Pine Script v5 following the supported ta.*/input.*/plot/hline/plotshape/barcolor functions (no if/else blocks, loops, user functions, request.security, or line/label objects).`;
+
+      const rangeRule = selectedRangeMeta
+        ? `- STRICT RANGE FOCUS: The user highlighted a specific chart window (${selectedRangeMeta.fromLabel} to ${selectedRangeMeta.toLabel}, ${selectedRangeMeta.barCount} bars, indices 0 to ${candles.length - 1}). Base your analysis, price levels, trendlines, Fibs, zones, markers, and answers strictly on the candles inside this selected window! Reference the window's dates, move %, high, and low. Only draw at indices 0..${candles.length - 1}.`
+        : '';
+
+      const systemInstruction = `You are a fast, precise TradingView charting assistant. Reply in 1-2 crisp sentences and return exact chart drawing actions.
+
+RULES:
+- Ground prices & verdict strictly in ${selectedRangeMeta ? 'the USER-SELECTED FOCUS RANGE candles' : '"App Official Signal" (when provided) and real candles'} (${rangeLow}-${rangeHigh}, last ${last.c}). Indices: 0 to ${candles.length - 1}.
+${rangeRule ? `${rangeRule}\n` : ''}- Extended hours: intraday bars carry [PRE]/[REG]/[POST]. When session breakdown is provided, state the exact $/pct difference between Regular, Pre-Market, and Post-Market if asked or notable.
+- Positions & Signal: ALWAYS take position direction (add_position_long for BUY/STRONG BUY, add_position_short for SELL/STRONG SELL), signal label, entryPrice (midpoint of app entryZone), stopLoss, and takeProfit DIRECTLY from App Official Signal unless the user explicitly specifies custom numeric prices.
+- Lines/shapes: add_trendline/add_ray/add_channel (t1Index<t2Index, p1Price, p2Price, optional offsetPrice), add_horizontal_line (price, label, color), add_zone, add_fib, add_marker (markerPosition aboveBar|belowBar, markerShape arrowUp|arrowDown|circle|square, short text), add_text.
+- Indicators: toggle_indicator (volume|ema9|ema20|ema50|ema200|sma20|sma50|sma200|bb|vwap|supertrend|rsi|macd, enabled true/false).
+${pineGuideSection}
+- Cleanup: remove_pine_indicator, clear_drawings, remove_by_label. Keep output compact (1-5 actions).`;
+
+      const displayTf = String(body.displayTimeframe || timeframe).slice(0, 12);
+      const customIndicators = Array.isArray(body.customIndicators) ? body.customIndicators.slice(0, 20) : [];
+      const userPrompt = `Symbol: ${symbol} | Timeframe: ${displayTf} (base ${timeframe}) | ${selectedRangeMeta ? 'Selected Window End Close' : 'Latest Close'}: ${last.c} | ${selectedRangeMeta ? 'Selected Range' : 'Visible Range'}: ${rangeLow} - ${rangeHigh}
+${selectedRangeSummary ? `${selectedRangeSummary}\n` : ''}${!selectedRangeMeta && sessionBreakdownText ? `Market Sessions & Extended Hours Breakdown:\n${sessionBreakdownText}\n` : ''}${appSignalJson ? `${selectedRangeMeta ? 'App Official Signal (current live symbol reference — ONLY use for position/signal requests; base chart analysis on the selected range candles above)' : 'App Official Signal & Technical Data (Authoritative Engine)'}:\n${appSignalJson}\n` : ''}Active Indicators: ${JSON.stringify(activeIndicators)}
+Custom Pine Indicators: ${JSON.stringify(customIndicators)}
+Existing Drawings: ${JSON.stringify(existingDrawings.slice(0, 20))}
+Key Swing Highs (index, date, price): ${JSON.stringify(swingHighs.slice(-12))}
+Key Swing Lows (index, date, price): ${JSON.stringify(swingLows.slice(-12))}
+${history ? `Recent chat:\n${history}\n` : ''}
+${selectedRangeMeta ? `OHLCV bars inside selected range (${barIndices.length} bars spanning idx 0..${candles.length - 1}, idx|date|OHLCV):` : 'Recent OHLCV bars (idx|date|OHLCV):'}
+${compactBars}
+
+User request: ${prompt}`;
+
+      const chartActionSchema = {
+        type: 'object',
+        properties: {
+          reply: { type: 'string' },
+          actions: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                action: {
+                  type: 'string',
+                  enum: [
+                    'add_trendline',
+                    'add_ray',
+                    'add_channel',
+                    'add_horizontal_line',
+                    'add_zone',
+                    'add_fib',
+                    'add_position_long',
+                    'add_position_short',
+                    'add_marker',
+                    'add_text',
+                    'toggle_indicator',
+                    'add_pine_indicator',
+                    'remove_pine_indicator',
+                    'clear_drawings',
+                    'remove_by_label',
+                  ],
+                },
+                label: { type: 'string' },
+                text: { type: 'string' },
+                title: { type: 'string' },
+                pineScript: { type: 'string' },
+                overlay: { type: 'boolean' },
+                color: { type: 'string' },
+                lineStyle: { type: 'string', enum: ['solid', 'dashed', 'dotted'] },
+                lineWidth: { type: 'number' },
+                extendRight: { type: 'boolean' },
+                price: { type: 'number' },
+                t1Index: { type: 'number' },
+                p1Price: { type: 'number' },
+                t2Index: { type: 'number' },
+                p2Price: { type: 'number' },
+                offsetPrice: { type: 'number' },
+                entryIndex: { type: 'number' },
+                endIndex: { type: 'number' },
+                entryPrice: { type: 'number' },
+                stopLoss: { type: 'number' },
+                takeProfit: { type: 'number' },
+                markerPosition: { type: 'string', enum: ['aboveBar', 'belowBar', 'inBar'] },
+                markerShape: { type: 'string', enum: ['arrowUp', 'arrowDown', 'circle', 'square'] },
+                indicator: {
+                  type: 'string',
+                  enum: [
+                    'volume',
+                    'ema9',
+                    'ema20',
+                    'ema50',
+                    'ema200',
+                    'sma20',
+                    'sma50',
+                    'sma200',
+                    'bb',
+                    'vwap',
+                    'supertrend',
+                    'rsi',
+                    'macd',
+                  ],
+                },
+                enabled: { type: 'boolean' },
+              },
+              required: ['action'],
+            },
+          },
+        },
+        required: ['reply', 'actions'],
+      };
+
+      let lastErrMsg = 'Chart AI request failed.';
+      let lastStatus = 502;
+
+      // Primary: try every configured Gemini key
+      for (const { apiKey: geminiApiKey, client: ai } of geminiClients) {
+        try {
+          const interaction = await ai.interactions.create({
+            model: 'gemini-helium',
+            system_instruction: systemInstruction,
+            input: userPrompt,
+            store: false,
+            generation_config: {
+              thinking_level: wantsPineGuide ? 'medium' : 'low',
+            },
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: chartActionSchema,
+            },
+          });
+
+          const rawText = interaction.output_text?.trim() || '';
+          if (!rawText) {
+            lastErrMsg = 'Chart AI returned an empty response.';
+            continue;
+          }
+          const parsed: { reply?: string; actions?: any[] } = JSON.parse(extractJsonObjectText(rawText));
+          geminiKeyHealth.markSucceeded(geminiApiKey);
+          const validationOhlcv: OHLCV[] = candles.length >= 60
+            ? candles.map((b) => ({ time: toSec(b.t), open: b.o, high: b.h, low: b.l, close: b.c, volume: b.v || 0 }))
+            : buildPineValidationCandles(260);
+          const checkedChart = await verifyAndRepairChartActions(
+            enforceAppSignalOnChartActions(Array.isArray(parsed.actions) ? parsed.actions : []),
+            String(parsed.reply || 'Done.'),
+            validationOhlcv,
+            prompt
+          );
+          return res.json({
+            reply: checkedChart.reply,
+            actions: checkedChart.actions,
+            model: 'gemini-helium',
+            appSignal: appSignalSummary,
+            selectedRange: selectedRangeMeta,
+          });
+        } catch (geminiErr: any) {
+          recordGeminiKeyError(geminiApiKey, geminiErr);
+          lastStatus =
+            typeof geminiErr?.status === 'number' && geminiErr.status >= 400 && geminiErr.status < 600
+              ? geminiErr.status
+              : 502;
+          lastErrMsg = sanitizeGatewayErrorText(geminiErr?.message || lastErrMsg);
+        }
+      }
+
+      // Failover: try every configured XPL key + unlocked model with compact JSON output
+      const xplModels = getXplCandidateModels();
+      const jsonInstruction = `${systemInstruction}\n\nRespond with ONLY valid JSON (no markdown): {"reply":string,"actions":[{"action":"add_trendline|add_ray|add_channel|add_horizontal_line|add_zone|add_fib|add_position_long|add_position_short|add_marker|add_text|toggle_indicator|add_pine_indicator|remove_pine_indicator|clear_drawings|remove_by_label","label"?:string,"text"?:string,"title"?:string,"pineScript"?:string,"overlay"?:boolean,"color"?:string,"lineStyle"?:"solid|dashed|dotted","price"?:number,"t1Index"?:number,"p1Price"?:number,"t2Index"?:number,"p2Price"?:number,"offsetPrice"?:number,"entryIndex"?:number,"endIndex"?:number,"entryPrice"?:number,"stopLoss"?:number,"takeProfit"?:number,"markerPosition"?:"aboveBar|belowBar","markerShape"?:"arrowUp|arrowDown|circle|square","indicator"?:string,"enabled"?:boolean}]}`;
+      xplKeyLoop: for (let keyIdx = 0; keyIdx < xplKeys.length; keyIdx++) {
+        const apiKey = xplKeys[keyIdx];
+        const hasAlternateKey = keyIdx < xplKeys.length - 1;
+        for (const model of xplModels) {
+          if (isXplModelCachedLocked(apiKey, model)) continue;
+          try {
+            const perModelTimeoutMs = model.startsWith('gemma-') ? 50_000 : 20_000;
+            const basePayload: Record<string, unknown> = {
+              model,
+              messages: [
+                { role: 'system', content: jsonInstruction },
+                { role: 'user', content: userPrompt },
+              ],
+              // Omit constrained json_object on gemma-* so it responds dramatically faster without decoding stalls
+              ...(model.startsWith('gemma-') ? {} : { response_format: { type: 'json_object' } }),
+              max_tokens: 4096,
+              temperature: 0.15,
+            };
+            const payloadBody: Record<string, unknown> = model.startsWith('gemma-')
+              ? { ...basePayload, reasoning_effort: 'low' }
+              : basePayload;
+            let upstreamRes = await fetchXplChatCompletion(
+              payloadBody,
+              apiKey,
+              AbortSignal.timeout(perModelTimeoutMs),
+              { allowRateLimitRetry: !hasAlternateKey }
+            );
+            if (!upstreamRes.ok && upstreamRes.status === 400 && model.startsWith('gemma-')) {
+              upstreamRes = await fetchXplChatCompletion(
+                basePayload,
+                apiKey,
+                AbortSignal.timeout(perModelTimeoutMs),
+                { allowRateLimitRetry: !hasAlternateKey }
+              );
+            }
+            const rawText = await upstreamRes.text().catch(() => '');
+            let envelope: any = null;
+            try {
+              envelope = JSON.parse(rawText);
+            } catch {
+              envelope = null;
+            }
+            if (!upstreamRes.ok) {
+              const upstreamMsg = String(
+                envelope?.error?.message || rawText || `Gateway error (${upstreamRes.status})`
+              );
+              lastErrMsg = sanitizeGatewayErrorText(formatXplGatewayError(upstreamMsg));
+              if (isAccountOrAuthKeyError(upstreamRes.status, upstreamMsg)) {
+                recordXplKeyFailure(apiKey, upstreamRes.status, upstreamMsg);
+                lastStatus = 502;
+                continue xplKeyLoop;
+              }
+              if (isRateLimitOrQuotaError(upstreamRes.status, upstreamMsg)) {
+                recordXplKeyFailure(apiKey, upstreamRes.status, upstreamMsg);
+                lastStatus = upstreamRes.status;
+                if (hasAlternateKey) continue xplKeyLoop;
+                continue;
+              }
+              if (isXplModelLockedError(upstreamMsg)) {
+                xplLockedModels.set(xplLockCacheKey(apiKey, model), Date.now());
+                lastStatus = 502;
+                continue;
+              }
+              lastStatus = upstreamRes.status;
+              continue;
+            }
+            const content = String(envelope?.choices?.[0]?.message?.content || '').trim();
+            if (!content) {
+              lastErrMsg = 'Chart AI returned an empty response.';
+              continue;
+            }
+            xplKeyHealth.markSucceeded(apiKey);
+            try {
+              const parsed: { reply?: string; actions?: any[] } = JSON.parse(extractJsonObjectText(content));
+              const validationOhlcv: OHLCV[] = candles.length >= 60
+                ? candles.map((b) => ({ time: toSec(b.t), open: b.o, high: b.h, low: b.l, close: b.c, volume: b.v || 0 }))
+                : buildPineValidationCandles(260);
+              const checkedChart = await verifyAndRepairChartActions(
+                enforceAppSignalOnChartActions(Array.isArray(parsed.actions) ? parsed.actions : []),
+                String(parsed.reply || 'Done.'),
+                validationOhlcv,
+                prompt
+              );
+              return res.json({
+                reply: checkedChart.reply,
+                actions: checkedChart.actions,
+                model: String(envelope?.model || model),
+                appSignal: appSignalSummary,
+                selectedRange: selectedRangeMeta,
+              });
+            } catch {
+              // Keep non-JSON text response cleanly instead of throwing away a completed answer
+              const validationOhlcv: OHLCV[] = candles.length >= 60
+                ? candles.map((b) => ({ time: toSec(b.t), open: b.o, high: b.h, low: b.l, close: b.c, volume: b.v || 0 }))
+                : buildPineValidationCandles(260);
+              const checkedChart = await verifyAndRepairChartActions(
+                enforceAppSignalOnChartActions([]),
+                content.slice(0, 1200),
+                validationOhlcv,
+                prompt
+              );
+              return res.json({
+                reply: checkedChart.reply,
+                actions: checkedChart.actions,
+                model: String(envelope?.model || model),
+                appSignal: appSignalSummary,
+                selectedRange: selectedRangeMeta,
+              });
+            }
+          } catch (xplErr: any) {
+            lastStatus = 502;
+            const msg = String(xplErr?.message || '');
+            lastErrMsg = /timeout|aborted/i.test(msg)
+              ? 'Chart AI took too long to respond. Please try again.'
+              : sanitizeGatewayErrorText(msg || lastErrMsg);
+            continue;
+          }
+        }
+      }
+
+      return res.status(lastStatus >= 400 && lastStatus < 600 ? lastStatus : 502).json({
+        error: lastErrMsg,
+      });
+    } catch (err: any) {
+      console.error('Error in /api/chart-ai:', err);
+      const status = typeof err?.status === 'number' && err.status >= 400 && err.status < 600 ? err.status : 500;
+      return res.status(status).json({ error: sanitizeGatewayErrorText(err?.message || 'Chart AI request failed.') });
+    }
+  });
+
   // API Route: Pre-Market News & Catalyst Screener
   app.post('/api/premarket-news/screener', async (req, res) => {
     try {
@@ -4139,11 +6047,14 @@ async function startServer() {
   registerIntelligenceRoutes(app, {
     evaluateAssetCached,
     generateNarrative: async (systemPrompt: string, userPrompt: string) => {
-      try {
-        const apiKeys = getXplApiKeyCandidates();
-        const models = getXplCandidateModels();
-        for (const apiKey of apiKeys) {
-          for (const model of models.slice(0, 2)) {
+      const apiKeys = getXplApiKeyCandidates();
+      const models = getXplCandidateModels();
+      xplLoop: for (let keyIdx = 0; keyIdx < apiKeys.length; keyIdx++) {
+        const apiKey = apiKeys[keyIdx];
+        const hasAlternateKey = keyIdx < apiKeys.length - 1;
+        for (const model of models.slice(0, 2)) {
+          if (isXplModelCachedLocked(apiKey, model)) continue;
+          try {
             const resp = await fetchXplChatCompletion(
               {
                 model,
@@ -4155,17 +6066,37 @@ async function startServer() {
                 temperature: 0.2,
               },
               apiKey,
-              AbortSignal.timeout(9000)
+              AbortSignal.timeout(9000),
+              { allowRateLimitRetry: !hasAlternateKey }
             );
             if (resp.ok) {
               const json: any = await resp.json().catch(() => null);
               const text = String(json?.choices?.[0]?.message?.content || '').trim();
-              if (text) return text;
+              if (text) {
+                xplKeyHealth.markSucceeded(apiKey);
+                return text;
+              }
+            } else {
+              const errText = await resp.text().catch(() => '');
+              if (isAccountOrAuthKeyError(resp.status, errText)) {
+                recordXplKeyFailure(apiKey, resp.status, errText);
+                continue xplLoop;
+              }
+              if (isRateLimitOrQuotaError(resp.status, errText)) {
+                recordXplKeyFailure(apiKey, resp.status, errText);
+                if (hasAlternateKey) continue xplLoop;
+              }
+              if (isXplModelLockedError(errText)) {
+                xplLockedModels.set(xplLockCacheKey(apiKey, model), Date.now());
+              }
             }
+          } catch {
+            continue xplLoop;
           }
         }
-        const geminiClient = getGeminiClient();
-        if (geminiClient) {
+      }
+      for (const { apiKey: geminiApiKey, client: geminiClient } of getGeminiClients()) {
+        try {
           const r = await geminiClient.models.generateContent({
             model: 'gemini-helium',
             contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
@@ -4176,10 +6107,13 @@ async function startServer() {
             },
           });
           const text = String(r?.text || '').trim();
-          if (text) return text;
+          if (text) {
+            geminiKeyHealth.markSucceeded(geminiApiKey);
+            return text;
+          }
+        } catch (err) {
+          recordGeminiKeyError(geminiApiKey, err);
         }
-      } catch {
-        return null;
       }
       return null;
     },

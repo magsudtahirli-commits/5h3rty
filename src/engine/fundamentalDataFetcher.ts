@@ -9,7 +9,7 @@ const USER_AGENT =
 const SEC_USER_AGENT = 'MaqsudTradingAI/1.0 (research@maqsudtrading.local)';
 
 const CACHE_TTL_MS = 10 * 60 * 1000;
-const NEGATIVE_TTL_MS = 3 * 60 * 1000;
+const NEGATIVE_TTL_MS = 10 * 60 * 1000;
 const CRUMB_TTL_MS = 25 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 20000;
 
@@ -46,6 +46,7 @@ function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, limit = MAX_CACHE
 let yahooCookie: string | null = null;
 let yahooCrumb: string | null = null;
 let yahooCrumbFetchedAt = 0;
+let yahooCrumbCooldownUntil = 0;
 let crumbInflight: Promise<{ cookie: string; crumb: string } | null> | null = null;
 
 let secTickerMapPromise: Promise<Map<string, { cik: string; title: string }>> | null = null;
@@ -111,16 +112,23 @@ function sanitizeYahooCrumb(usedCrumb?: string | null): void {
   if (usedCrumb && yahooCrumb && usedCrumb !== yahooCrumb) {
     return;
   }
+  if (Date.now() - yahooCrumbFetchedAt < 5000) {
+    return;
+  }
   yahooCookie = null;
   yahooCrumb = null;
   yahooCrumbFetchedAt = 0;
 }
 
-async function getYahooCrumbAndCookie(forceRefresh = false): Promise<{ cookie: string; crumb: string } | null> {
-  if (!forceRefresh && yahooCookie && yahooCrumb && Date.now() - yahooCrumbFetchedAt < CRUMB_TTL_MS) {
+export async function getYahooCrumbAndCookie(forceRefresh = false): Promise<{ cookie: string; crumb: string } | null> {
+  const now = Date.now();
+  if (!forceRefresh && yahooCookie && yahooCrumb && now - yahooCrumbFetchedAt < CRUMB_TTL_MS) {
     return { cookie: yahooCookie, crumb: yahooCrumb };
   }
-  if (crumbInflight && !forceRefresh) return crumbInflight;
+  if (crumbInflight) return crumbInflight;
+  if (now < yahooCrumbCooldownUntil) {
+    return yahooCookie && yahooCrumb ? { cookie: yahooCookie, crumb: yahooCrumb } : null;
+  }
 
   crumbInflight = (async () => {
     try {
@@ -149,12 +157,17 @@ async function getYahooCrumbAndCookie(forceRefresh = false): Promise<{ cookie: s
             },
             signal: AbortSignal.timeout(4000),
           });
+          if (crumbRes.status === 429) {
+            yahooCrumbCooldownUntil = Date.now() + 10000;
+            continue;
+          }
           if (!crumbRes.ok) continue;
           const crumbText = (await crumbRes.text()).trim();
-          if (crumbText && !crumbText.includes('{') && !crumbText.includes('<')) {
+          if (crumbText && !crumbText.includes('{') && !crumbText.includes('<') && !/too many/i.test(crumbText)) {
             yahooCookie = rawCookieHeader;
             yahooCrumb = crumbText;
             yahooCrumbFetchedAt = Date.now();
+            yahooCrumbCooldownUntil = 0;
             return { cookie: yahooCookie, crumb: yahooCrumb };
           }
         } catch {
@@ -198,7 +211,6 @@ const QUOTE_SUMMARY_MODULES = [
 
 const QUOTE_SUMMARY_LITE_MODULES = [
   'assetProfile',
-  'summaryProfile',
   'price',
   'summaryDetail',
   'defaultKeyStatistics',
@@ -213,8 +225,9 @@ async function fetchYahooQuoteSummary(
   symbol: string,
   options: { lite?: boolean } = {}
 ): Promise<{ result: any | null; definiteNotFound: boolean }> {
-  const modules = options.lite ? QUOTE_SUMMARY_LITE_MODULES : QUOTE_SUMMARY_MODULES;
-  const timeoutMs = options.lite ? 4500 : 6500;
+  const isLite = Boolean(options.lite);
+  const modules = isLite ? QUOTE_SUMMARY_LITE_MODULES : QUOTE_SUMMARY_MODULES;
+  const timeoutMs = isLite ? 2600 : 6500;
   let sawDefinite404 = false;
   const startHost = yahooHostCounter++ % 2;
   const hosts = ['query1.finance.yahoo.com', 'query2.finance.yahoo.com'];
@@ -239,10 +252,13 @@ async function fetchYahooQuoteSummary(
       });
       if (res.status === 401 || res.status === 403) {
         sanitizeYahooCrumb(auth?.crumb);
+        if (isLite && Date.now() < yahooCrumbCooldownUntil) {
+          return { result: null, definiteNotFound: false };
+        }
         continue;
       }
       if (res.status === 429) {
-        if (attempt === 0) {
+        if (!isLite && attempt === 0) {
           await new Promise<void>((resolve) => setTimeout(resolve, 250 + Math.floor(Math.random() * 350)));
           continue;
         }
@@ -253,6 +269,7 @@ async function fetchYahooQuoteSummary(
           sawDefinite404 = true;
           return { result: null, definiteNotFound: true };
         }
+        if (isLite) return { result: null, definiteNotFound: false };
         continue;
       }
       const json = await res.json();
@@ -263,6 +280,7 @@ async function fetchYahooQuoteSummary(
         return { result: null, definiteNotFound: true };
       }
     } catch {
+      if (isLite) return { result: null, definiteNotFound: false };
       // retry once with fresh crumb / alternate host
     }
   }

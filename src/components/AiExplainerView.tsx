@@ -27,6 +27,12 @@ import {
   parseFallbackUserCommand,
   stripStreamingActionTags,
 } from '../engine/aiMemoryParser';
+import {
+  extractPineScriptsFromMarkdown,
+  loadPineIndicators,
+  upsertPineIndicator,
+} from '../engine/pineIndicatorStore';
+import { validatePineScript } from '../engine/pineScriptValidator';
 import { AiActionBadge, PriceAlertCondition, PriceAlertItem } from '../types/aiMemory';
 import { useTimeTravel } from './TimeTravelPanel';
 import {
@@ -34,6 +40,7 @@ import {
   ArrowUpRight,
   Bell,
   Brain,
+  CandlestickChart,
   Check,
   Copy,
   MessageSquarePlus,
@@ -56,6 +63,7 @@ interface AiExplainerViewProps {
   availableEvaluations: EvaluationResult[];
   launchRequest?: AiLaunchRequest | null;
   onOpenAnalyzer?: (symbol: string, holdDays: number) => void;
+  onOpenChart?: (symbol: string) => void;
   onEvaluationLoaded?: (ev: EvaluationResult, holdDays: number) => void;
   onUpdateTabMeta?: (title: string, symbol?: string, holdDays?: number) => void;
 }
@@ -1127,6 +1135,7 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
   availableEvaluations,
   launchRequest,
   onOpenAnalyzer,
+  onOpenChart,
   onEvaluationLoaded,
   onUpdateTabMeta,
 }) => {
@@ -3138,6 +3147,18 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
         recentAppSignals: recentAppSignalsPayload.length > 0 ? recentAppSignalsPayload : undefined,
         aiMemory: aiMemoryPayload.length > 0 ? aiMemoryPayload : undefined,
         priceAlerts: priceAlertsPayload.length > 0 ? priceAlertsPayload : undefined,
+        customIndicators: (() => {
+          const saved = loadPineIndicators().slice(-8);
+          return saved.length > 0
+            ? saved.map((s) => ({
+                id: s.id,
+                title: s.title,
+                overlay: s.overlay,
+                visible: s.visible,
+                code: s.code.slice(0, 3200),
+              }))
+            : undefined;
+        })(),
         messages: nextThread.map((m) => ({
           role: m.role,
           content: m.content,
@@ -3424,6 +3445,33 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
         }
 
         const displayContent = parsedActions.cleanText || stripStreamingActionTags(accumulated.trim());
+
+        // Automatically validate & add any generated Pine Script indicator blocks to My Indicators so they can be added to any chart
+        const extractedIndicators = extractPineScriptsFromMarkdown(displayContent);
+        for (const ind of extractedIndicators) {
+          const check = validatePineScript(ind.code, undefined, ind.title, ind.overlay);
+          const savedInd = upsertPineIndicator({
+            title: check.result.title || ind.title,
+            code: check.normalizedCode,
+            overlay: check.result.overlay,
+            visible: check.ok,
+            createdBy: 'ai',
+          });
+          appliedBadges.push({
+            id: `act-ind-${savedInd.id}`,
+            kind: 'indicator_saved',
+            label: check.ok
+              ? `Verified & added to My Indicators: ${savedInd.title} · Open Chart`
+              : `Saved to My Indicators (${savedInd.title}) — needs review`,
+            detail: check.ok
+              ? savedInd.overlay
+                ? 'Overlay indicator · compiled cleanly'
+                : 'Sub-pane indicator · compiled cleanly'
+              : check.error || 'Check Pine Editor for details',
+            symbol: targetEval?.symbol || initialSymbol || 'AAPL',
+          });
+        }
+
         const assistantMsg: AiChatMessage = {
           id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           role: 'assistant',
@@ -3918,13 +3966,15 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
             {!attachedEvaluation && availableEvaluations.length > 0 && (
               <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1 text-[10px] font-mono">
                 <span className="text-slate-500">Open app charts:</span>
-                {availableEvaluations.slice(0, 6).map((ev) => (
+                {availableEvaluations.slice(0, 6).map((ev, idx) => (
                   <button
-                    key={`${ev.symbol}-${ev.timeframe}`}
+                    key={`${ev.symbol}-${ev.timeframe}-${ev.holdDays ?? 'na'}-${ev.asOfTime ?? 'live'}-${idx}`}
                     type="button"
                     onClick={() => {
                       const days =
-                        ev.timeframe === '1m' || ev.timeframe === '5m' || ev.timeframe === '15m' || ev.timeframe === '30m'
+                        typeof ev.holdDays === 'number' && Number.isFinite(ev.holdDays)
+                          ? ev.holdDays
+                          : ev.timeframe === '1m' || ev.timeframe === '5m' || ev.timeframe === '15m' || ev.timeframe === '30m'
                           ? 0
                           : ev.timeframe === '1h'
                           ? 1
@@ -3937,7 +3987,7 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
                     }}
                     className="px-2 py-0.5 rounded bg-[#121723] hover:bg-[#1b2234] border border-[#222a3c] text-slate-300 hover:text-cyan-300 transition-colors cursor-pointer"
                   >
-                    {ev.symbol} · {ev.timeframe} · {ev.signal.split(' ')[0]}
+                    {ev.symbol} · {typeof ev.holdDays === 'number' ? `${ev.holdDays}d` : ev.timeframe} · {ev.signal.split(' ')[0]}
                   </button>
                 ))}
               </div>
@@ -3998,27 +4048,36 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
                     {msg.actions && msg.actions.length > 0 && (
                       <div className="mt-2.5 pt-2 border-t border-[#2A2E39] flex flex-wrap gap-1.5">
                         {msg.actions.map((act) => {
+                          const isIndicator = act.kind === 'indicator_saved';
                           const isAlert = act.kind === 'alert_created' || act.kind === 'alert_cancelled';
-                          const chipStyle =
-                            act.kind === 'alert_created'
-                              ? 'bg-[#F59E0B]/12 border-[#F59E0B]/40 text-[#FCD34D] hover:bg-[#F59E0B]/20'
-                              : act.kind === 'memory_saved'
-                              ? 'bg-[#2962FF]/12 border-[#2962FF]/40 text-[#93C5FD] hover:bg-[#2962FF]/20'
-                              : 'bg-[#2A2E39] border-[#363A45] text-[#B2B5BE] hover:text-[#F0F3FA]';
+                          const chipStyle = isIndicator
+                            ? 'bg-[#089981]/15 border-[#089981]/45 text-[#34D399] hover:bg-[#089981]/25'
+                            : act.kind === 'alert_created'
+                            ? 'bg-[#F59E0B]/12 border-[#F59E0B]/40 text-[#FCD34D] hover:bg-[#F59E0B]/20'
+                            : act.kind === 'memory_saved'
+                            ? 'bg-[#2962FF]/12 border-[#2962FF]/40 text-[#93C5FD] hover:bg-[#2962FF]/20'
+                            : 'bg-[#2A2E39] border-[#363A45] text-[#B2B5BE] hover:text-[#F0F3FA]';
                           return (
                             <button
                               key={act.id}
                               type="button"
-                              onClick={() =>
+                              onClick={() => {
+                                if (isIndicator) {
+                                  const sym = act.symbol || attachedEvaluation?.symbol || initialSymbol || 'AAPL';
+                                  onOpenChart?.(sym);
+                                  return;
+                                }
                                 window.dispatchEvent(
                                   new CustomEvent('maqsud:open-memory-alerts', {
                                     detail: { tab: isAlert ? 'alerts' : 'memory' },
                                   })
-                                )
-                              }
+                                );
+                              }}
                               className={`px-2 py-1 rounded-md border text-[11px] font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer ${chipStyle}`}
                             >
-                              {isAlert ? (
+                              {isIndicator ? (
+                                <CandlestickChart className="w-3 h-3 shrink-0" />
+                              ) : isAlert ? (
                                 <Bell className="w-3 h-3 shrink-0" />
                               ) : (
                                 <Brain className="w-3 h-3 shrink-0" />

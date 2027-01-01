@@ -13,6 +13,9 @@ import {
   ChevronRight,
   Bell,
   BellRing,
+  SlidersHorizontal,
+  Activity,
+  Newspaper,
 } from 'lucide-react';
 import { WorkspaceTab, WorkspaceTabKind } from '../types/market';
 import { getAsOfMs } from '../engine/timeTravel';
@@ -226,11 +229,43 @@ export const Header: React.FC<HeaderProps> = ({
         >
           <button
             type="button"
+            onClick={() => onAddTab('checking')}
+            className="px-3 py-1.5 rounded-md text-[13px] font-medium text-[#B2B5BE] hover:text-[#F0F3FA] hover:bg-[#1E222D] transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Activity className="w-3.5 h-3.5 text-[#089981] shrink-0" />
+            <span>Checking</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onAddTab('news')}
+            className="px-3 py-1.5 rounded-md text-[13px] font-medium text-[#B2B5BE] hover:text-[#F0F3FA] hover:bg-[#1E222D] transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Newspaper className="w-3.5 h-3.5 text-[#2962FF] shrink-0" />
+            <span>News</span>
+          </button>
+          <button
+            type="button"
             onClick={() => onAddTab('screener')}
             className="px-3 py-1.5 rounded-md text-[13px] font-medium text-[#B2B5BE] hover:text-[#F0F3FA] hover:bg-[#1E222D] transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Search className="w-3.5 h-3.5 text-[#089981] shrink-0" />
             <span>Screener</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onAddTab('regular_screener')}
+            className="px-3 py-1.5 rounded-md text-[13px] font-medium text-[#B2B5BE] hover:text-[#F0F3FA] hover:bg-[#1E222D] transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+            <span>All Screener</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onAddTab('charts')}
+            className="px-3 py-1.5 rounded-md text-[13px] font-medium text-[#B2B5BE] hover:text-[#F0F3FA] hover:bg-[#1E222D] transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <CandlestickChart className="w-3.5 h-3.5 text-[#089981] shrink-0" />
+            <span>Charts</span>
           </button>
           <button
             type="button"
@@ -345,11 +380,43 @@ export const Header: React.FC<HeaderProps> = ({
         >
           <button
             type="button"
+            onClick={() => onAddTab('checking')}
+            className="px-2.5 py-1 rounded bg-[#1E222D] text-[11.5px] font-medium text-[#D1D4DC] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Activity className="w-3 h-3 text-[#089981]" />
+            Checking
+          </button>
+          <button
+            type="button"
+            onClick={() => onAddTab('news')}
+            className="px-2.5 py-1 rounded bg-[#1E222D] text-[11.5px] font-medium text-[#D1D4DC] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Newspaper className="w-3 h-3 text-[#2962FF]" />
+            News
+          </button>
+          <button
+            type="button"
             onClick={() => onAddTab('screener')}
             className="px-2.5 py-1 rounded bg-[#1E222D] text-[11.5px] font-medium text-[#D1D4DC] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Search className="w-3 h-3 text-[#089981]" />
             Screener
+          </button>
+          <button
+            type="button"
+            onClick={() => onAddTab('regular_screener')}
+            className="px-2.5 py-1 rounded bg-[#1E222D] text-[11.5px] font-medium text-[#D1D4DC] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <SlidersHorizontal className="w-3 h-3 text-cyan-400" />
+            All Screener
+          </button>
+          <button
+            type="button"
+            onClick={() => onAddTab('charts')}
+            className="px-2.5 py-1 rounded bg-[#1E222D] text-[11.5px] font-medium text-[#D1D4DC] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <CandlestickChart className="w-3 h-3 text-[#089981]" />
+            Charts
           </button>
           <button
             type="button"
@@ -406,8 +473,16 @@ export const Header: React.FC<HeaderProps> = ({
             {tabs.map((tab) => {
               const isActive = tab.id === activeTabId;
               const Icon =
-                tab.kind === 'screener'
+                tab.kind === 'checking'
+                  ? Activity
+                  : tab.kind === 'news'
+                  ? Newspaper
+                  : tab.kind === 'screener'
                   ? Search
+                  : tab.kind === 'regular_screener'
+                  ? SlidersHorizontal
+                  : tab.kind === 'charts'
+                  ? CandlestickChart
                   : tab.kind === 'fundamental_screener' || tab.kind === 'fundamental_analyzer'
                   ? Building2
                   : tab.kind === 'ai'
@@ -432,7 +507,11 @@ export const Header: React.FC<HeaderProps> = ({
                     <Icon
                       className={`w-3.5 h-3.5 shrink-0 ${
                         isActive
-                          ? tab.kind === 'screener' || tab.kind === 'fundamental_screener'
+                          ? tab.kind === 'checking' ||
+                            tab.kind === 'screener' ||
+                            tab.kind === 'fundamental_screener' ||
+                            tab.kind === 'regular_screener' ||
+                            tab.kind === 'charts'
                             ? 'text-[#089981]'
                             : 'text-[#2962FF]'
                           : 'text-[#5D606B]'

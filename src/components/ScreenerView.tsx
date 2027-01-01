@@ -600,8 +600,6 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
       'VolatilityRating',
       'ProjectedMovePct',
       'ExtendedMovePct',
-      'WinRate',
-      'TradesCount',
       'EstHigh',
       'ActualPeakPct',
       'ActualPeakPrice',
@@ -645,8 +643,6 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
         r.VolatilityRating ?? '',
         proj.movePct,
         proj.extendedMovePct ?? '',
-        r.WinRate,
-        r.BacktestTrades ?? 0,
         r.EstHigh,
         r.ActualPeakPct ?? '',
         r.ActualPeakPrice ?? '',
@@ -1495,7 +1491,7 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
                 </button>
               </div>
             </div>
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2 py-1 text-[10px] text-slate-400">
+            <div className="grid grid-cols-2 sm:grid-cols-2 lg:grid-cols-4 gap-2 py-1 text-[10px] text-slate-400">
               <div>
                 Est High: <strong className="text-slate-200 tabular-nums">{formatPrice(selectedRow.EstHigh)}</strong>
               </div>
@@ -1532,20 +1528,6 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
                   {typeof selectedRow.BuyProb === 'number'
                     ? ` (B ${selectedRow.BuyProb}% / S ${selectedRow.SellProb}% / NT ${selectedRow.NoTradeProb}%)`
                     : ''}
-                </strong>
-              </div>
-              <div>
-                Backtest:{' '}
-                <strong
-                  className={`tabular-nums ${
-                    selectedRow.ProfitFactor >= 1.2
-                      ? 'text-emerald-300'
-                      : selectedRow.ProfitFactor < 0.85 && selectedRow.BacktestTrades >= 5
-                      ? 'text-rose-300'
-                      : 'text-slate-200'
-                  }`}
-                >
-                  {selectedRow.WinRate}% WR ({selectedRow.BacktestTrades} trd · PF {selectedRow.ProfitFactor.toFixed(2)})
                 </strong>
               </div>
               <div>

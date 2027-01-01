@@ -50,18 +50,20 @@ export const AlertSignalBanner: React.FC<AlertSignalBannerProps> = ({
       aria-live="assertive"
     >
       {alerts.slice(0, 3).map((alert) => {
+        const isTest = alert.id.startsWith('test-');
         const sig = alert.triggeredSignal;
         const ev = alert.triggeredEvent;
         const kind = alert.kind || 'PRICE';
         const isNews = kind === 'NEWS' || kind === 'EARNINGS';
         const safeLink = ev?.link ? sanitizeHttpUrl(ev.link) : '';
 
-        const headerBorder =
-          ev?.sentiment === 'BULLISH'
-            ? 'border-emerald-500/55'
-            : ev?.sentiment === 'BEARISH'
-            ? 'border-rose-500/55'
-            : 'border-[#F59E0B]/60';
+        const headerBorder = isTest
+          ? 'border-[#2962FF]/70'
+          : ev?.sentiment === 'BULLISH'
+          ? 'border-emerald-500/55'
+          : ev?.sentiment === 'BEARISH'
+          ? 'border-rose-500/55'
+          : 'border-[#F59E0B]/60';
 
         return (
           <div
@@ -71,7 +73,9 @@ export const AlertSignalBanner: React.FC<AlertSignalBannerProps> = ({
             <div className="flex items-start justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
                 <div className="w-7 h-7 rounded-md bg-[#2A2E39] border border-[#363A45] flex items-center justify-center shrink-0">
-                  {kind === 'EARNINGS' ? (
+                  {isTest ? (
+                    <BellRing className="w-4 h-4 text-[#60A5FA]" />
+                  ) : kind === 'EARNINGS' ? (
                     <FileText className="w-4 h-4 text-cyan-300" />
                   ) : kind === 'NEWS' ? (
                     <Newspaper className="w-4 h-4 text-[#60A5FA]" />
@@ -82,17 +86,30 @@ export const AlertSignalBanner: React.FC<AlertSignalBannerProps> = ({
                   )}
                 </div>
                 <div className="min-w-0">
-                  <div className="text-[12.5px] font-bold text-[#F0F3FA] font-mono truncate">
-                    {kind === 'EARNINGS'
-                      ? `${alert.symbol} Quarterly Report`
-                      : kind === 'NEWS'
-                      ? `${alert.symbol} News Alert`
-                      : kind === 'SIGNAL'
-                      ? `${alert.symbol} Signal Alert`
-                      : `${alert.symbol} Alert · ${formatPrice(alert.triggeredPrice ?? alert.targetPrice)}`}
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    {isTest && (
+                      <span className="px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider rounded bg-[#2962FF]/20 text-[#93C5FD] border border-[#2962FF]/45 shrink-0">
+                        Test
+                      </span>
+                    )}
+                    <div className="text-[12.5px] font-bold text-[#F0F3FA] font-mono truncate">
+                      {isTest
+                        ? alert.triggeredPrice && alert.triggeredPrice > 0
+                          ? `${alert.symbol} Test Alert · ${formatPrice(alert.triggeredPrice)}`
+                          : `${alert.symbol} Test Alert`
+                        : kind === 'EARNINGS'
+                        ? `${alert.symbol} Quarterly Report`
+                        : kind === 'NEWS'
+                        ? `${alert.symbol} News Alert`
+                        : kind === 'SIGNAL'
+                        ? `${alert.symbol} Signal Alert`
+                        : `${alert.symbol} Alert · ${formatPrice(alert.triggeredPrice ?? alert.targetPrice)}`}
+                    </div>
                   </div>
                   <div className="text-[10.5px] text-[#B2B5BE] truncate">
-                    {isNews
+                    {isTest
+                      ? alert.note || 'Alert delivery check complete.'
+                      : isNews
                       ? `${ev?.publisher || ev?.sourceFeed || 'Live Feed'}${
                           alert.triggeredPrice ? ` · Live ${formatPrice(alert.triggeredPrice)}` : ''
                         }`
@@ -171,7 +188,9 @@ export const AlertSignalBanner: React.FC<AlertSignalBannerProps> = ({
               </div>
             ) : !isNews ? (
               <div className="text-[11px] text-[#D1D4DC]">
-                Condition triggered. Open the chart to inspect the latest setup.
+                {isTest
+                  ? 'Alerts are ready. Dismiss this banner anytime.'
+                  : 'Condition triggered. Open the chart to inspect the latest setup.'}
               </div>
             ) : null}
 

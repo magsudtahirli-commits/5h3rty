@@ -106,7 +106,7 @@ export interface PriceAlertItem {
 
 export interface AiActionBadge {
   id: string;
-  kind: 'memory_saved' | 'memory_deleted' | 'alert_created' | 'alert_cancelled';
+  kind: 'memory_saved' | 'memory_deleted' | 'alert_created' | 'alert_cancelled' | 'indicator_saved';
   label: string;
   detail?: string;
   symbol?: string;

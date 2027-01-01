@@ -5,6 +5,7 @@ import {
   FundamentalScreenerRow,
   MarketCapFilter,
 } from '../types/fundamental';
+import { peekYahooSparkDecision, probeYahooSparkBatch } from './dataFetcher';
 import { fetchRawFundamentalPayload, warmYahooCrumb } from './fundamentalDataFetcher';
 import { evaluateFundamentals } from './fundamentalEngine';
 import {
@@ -549,15 +550,43 @@ export async function runFundamentalScreener(
   let cursor = startOffset;
   let lastEmitAt = 0;
   const CONCURRENCY = isCustom || isBenchmarkOnly
-    ? Math.min(16, Math.max(1, total - startOffset))
-    : Math.min(24, Math.max(1, total - startOffset));
+    ? Math.min(24, Math.max(1, total - startOffset))
+    : Math.min(56, Math.max(1, total - startOffset));
+
+  // Pre-probe non-benchmark tickers in overlapping 320-ticker Yahoo Spark batches (no crumb needed)
+  // to skip dead/delisted symbols ~20x faster than individual quoteSummary requests.
+  const useSparkPreProbe = !isCustom && !isBenchmarkOnly && total - startOffset >= 40;
+  const SPARK_BLOCK_SIZE = 320;
+  const sparkBlockMap = new Map<number, Promise<void>>();
+  const ensureSparkBlock = (blockIdx: number): Promise<void> => {
+    if (!useSparkPreProbe) return Promise.resolve();
+    const existing = sparkBlockMap.get(blockIdx);
+    if (existing) return existing;
+    const bStart = startOffset + blockIdx * SPARK_BLOCK_SIZE;
+    if (bStart >= total) return Promise.resolve();
+    const bEnd = Math.min(total, bStart + SPARK_BLOCK_SIZE);
+    const syms: string[] = [];
+    for (let k = bStart; k < bEnd; k++) {
+      const sym = candidates[k];
+      if (!DEFAULT_FUNDAMENTAL_SET.has(sym) && peekYahooSparkDecision(sym) === 'unknown') {
+        syms.push(sym);
+      }
+    }
+    const p =
+      syms.length > 0
+        ? probeYahooSparkBatch(syms, { externalSignal: abortSignal, timeoutMs: 1800 })
+        : Promise.resolve();
+    sparkBlockMap.set(blockIdx, p);
+    if (blockIdx >= 4) sparkBlockMap.delete(blockIdx - 4);
+    return p;
+  };
 
   // Initial universe count frame
   onProgress?.(startOffset, total, 0, [], universeLoad.source);
 
   const flushProgress = (force = false) => {
     const now = Date.now();
-    if (!force && pendingNewRows.length < 8 && now - lastEmitAt < 220) {
+    if (!force && pendingNewRows.length < 16 && now - lastEmitAt < 250) {
       return;
     }
     lastEmitAt = now;
@@ -575,6 +604,22 @@ export async function runFundamentalScreener(
       const idx = cursor++;
       const sym = candidates[idx];
       try {
+        if (useSparkPreProbe && !DEFAULT_FUNDAMENTAL_SET.has(sym)) {
+          const blockIdx = Math.floor((idx - startOffset) / SPARK_BLOCK_SIZE);
+          const blockPromise = ensureSparkBlock(blockIdx);
+          if (startOffset + (blockIdx + 1) * SPARK_BLOCK_SIZE < total) {
+            void ensureSparkBlock(blockIdx + 1);
+          }
+          if (startOffset + (blockIdx + 2) * SPARK_BLOCK_SIZE < total) {
+            void ensureSparkBlock(blockIdx + 2);
+          }
+          await blockPromise;
+          if (peekYahooSparkDecision(sym) === 'dead') {
+            completedCount++;
+            flushProgress(false);
+            continue;
+          }
+        }
         const ev = await analyzeCompanyFundamentals(sym, {
           includePeers: false,
           includeSec: useDirectSec,

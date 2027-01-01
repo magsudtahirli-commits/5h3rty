@@ -369,3 +369,141 @@ test('confirms technical breakout with live price reaction and expands expected 
   assert.ok((boosted.probabilities?.expectedMovePct ?? 0) > (bullTech.probabilities?.expectedMovePct ?? 0));
   assert.equal(boosted.probabilities?.projectedPricePct, boosted.probabilities?.expectedMovePct);
 });
+
+test('keeps decisive 10-bull/1-bear BUY setup bullish when bullish news meets a single selling rejection candle', () => {
+  const nowMs = Date.UTC(2026, 11, 17, 13, 0, 0);
+  const crwvEval = createMockEvaluation({
+    symbol: 'CRWV',
+    price: 56.36,
+    signal: 'BUY / BULLISH BIAS',
+    score: 2,
+    rawScore: 2.03,
+    confidence: 29,
+    grade: 'D',
+    entryZone: { low: 55.5, high: 56.8 },
+    takeProfit: 61.5,
+    takeProfit2: 65.0,
+    tpPct: 9.12,
+    tp2Pct: 15.33,
+    stopLoss: 52.8,
+    slPct: 6.32,
+    riskReward: 1.44,
+    signalTally: {
+      bullishCount: 10,
+      bearishCount: 1,
+      neutralCount: 1,
+      totalSignals: 12,
+      bullishSignals: ['EMA 9/21/50 Stack', 'Supertrend', 'Above VWAP', 'ADX +DI', 'MACD Crossover', 'RSI 65', 'ROC10', 'OBV', 'Structure', 'MTF'],
+      bearishSignals: ['Below EMA200'],
+      neutralSignals: ['ML Neutral'],
+      winner: 'BULLISH',
+    },
+    probabilities: {
+      buyProbability: 46,
+      sellProbability: 12,
+      noTradeProbability: 42,
+      predictedDirection: 'BUY',
+      expectedMovePct: 4.8,
+      projectedPricePct: 4.8,
+      potentialMaxMovePct: 7.2,
+      signalStrength: 55,
+      buyScore: 60,
+      sellScore: 18,
+      noTradeScore: 42,
+      supportingEvidence: ['10 bullish indicators'],
+      conflictingEvidence: ['Selling rejection candle'],
+    },
+    warnings: ['Active selling rejection off high (-3.0% fade, closed in bottom 10% of range)'],
+    backtest: {
+      strategyReturn: -12,
+      buyHoldReturn: 4,
+      tradesCount: 12,
+      scoreThreshold: 2,
+      winRate: 16.7,
+      expectancyPct: -4.44,
+      profitFactor: 0.4,
+      maxDrawdown: -18,
+      avgRR: 1.2,
+    },
+  });
+
+  const bullNews = [
+    createNewsItem({
+      id: 'crwv-1',
+      title: 'CoreWeave capacity is 3x more than every neocloud combined, Cantor says',
+      catalystType: 'GENERAL',
+      sentiment: 'BULLISH',
+      catalystScore: 75,
+      preMarketChangePct: null,
+      publishedMs: nowMs - 2 * 3600_000,
+    }),
+  ];
+
+  const result = combineTechnicalAndNewsSignal(crwvEval, bullNews, { nowMs });
+
+  assert.equal(result.signal, 'BUY / BULLISH BIAS');
+  assert.ok(result.score >= 1 && result.score <= 2, `Expected capped bullish score 1..2, got ${result.score}`);
+  assert.equal(result.newsSignal?.alignment, 'CONFIRMS_TECHNICAL');
+  assert.equal(result.warnings.some((w) => w.includes('News Divergence:')), false);
+  assert.ok(result.warnings.some((w) => w.includes('Candle Rejection Caution:')));
+  assert.equal(result.probabilities?.predictedDirection, 'BUY');
+  assert.ok(result.takeProfit !== null && result.takeProfit > result.price);
+});
+
+test('keeps NO TRADE probabilities coherent and avoids false News Divergence when rejection flips borderline setup neutral', () => {
+  const nowMs = Date.UTC(2026, 11, 17, 13, 0, 0);
+  const borderlineEval = createMockEvaluation({
+    signal: 'BUY / BULLISH BIAS',
+    score: 2,
+    confidence: 55,
+    signalTally: {
+      bullishCount: 5,
+      bearishCount: 4,
+      neutralCount: 3,
+      totalSignals: 12,
+      bullishSignals: ['A', 'B', 'C', 'D', 'E'],
+      bearishSignals: ['F', 'G', 'H', 'I'],
+      neutralSignals: ['J', 'K', 'L'],
+      winner: 'BULLISH',
+    },
+    probabilities: {
+      buyProbability: 48,
+      sellProbability: 12,
+      noTradeProbability: 40,
+      predictedDirection: 'BUY',
+      expectedMovePct: 3.5,
+      projectedPricePct: 3.5,
+      potentialMaxMovePct: 5.5,
+      signalStrength: 50,
+      buyScore: 52,
+      sellScore: 20,
+      noTradeScore: 40,
+      supportingEvidence: ['Mild edge'],
+      conflictingEvidence: ['Rejection bar'],
+    },
+    warnings: ['Active selling rejection off high (-3.2% fade, closed in bottom 8% of range)'],
+  });
+
+  const bullNews = [
+    createNewsItem({
+      id: 'bline-1',
+      title: 'CoreWeave expands enterprise AI capacity',
+      catalystType: 'GENERAL',
+      sentiment: 'BULLISH',
+      catalystScore: 70,
+      preMarketChangePct: null,
+      publishedMs: nowMs - 3600_000,
+    }),
+  ];
+
+  const result = combineTechnicalAndNewsSignal(borderlineEval, bullNews, { nowMs });
+
+  assert.equal(result.signal, 'NEUTRAL / WAIT');
+  assert.equal(result.probabilities?.predictedDirection, 'NO TRADE');
+  assert.ok(
+    (result.probabilities?.noTradeProbability ?? 0) > (result.probabilities?.buyProbability ?? 0),
+    `Expected noTrade > buy, got ${JSON.stringify(result.probabilities)}`
+  );
+  assert.equal(result.warnings.some((w) => w.includes('News Divergence:')), false);
+  assert.equal(result.newsSignal?.reactionLabel, 'Headline vs. Candle Rejection');
+});

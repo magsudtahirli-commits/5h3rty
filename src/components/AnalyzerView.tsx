@@ -820,8 +820,8 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
                   >
                     <div className="text-[9px] font-mono text-slate-400 uppercase whitespace-nowrap">
                       {projectedMove?.direction === 'FLAT'
-                        ? 'Est. Close Range'
-                        : `Est. Close Range (${holdHorizon.shortLabel})`}
+                        ? 'Max Target'
+                        : `Max Target (${holdHorizon.shortLabel})`}
                     </div>
                     <div
                       className={`text-xs sm:text-sm font-black font-mono mt-0.5 tabular-nums ${
@@ -832,46 +832,28 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
                           : 'text-amber-300'
                       }`}
                     >
-                      {projectedMove?.projectedPrice != null ? (() => {
-                        const maePct = data.probabilities?.predictionMaePct;
-                        if (typeof maePct === 'number' && Number.isFinite(maePct) && maePct > 0) {
-                          const lowP = Math.max(0.0001, projectedMove.projectedPrice * (1 - maePct / 100));
-                          const highP = projectedMove.projectedPrice * (1 + maePct / 100);
-                          return (
-                            <>
-                              {formatPrice(lowP)} – {formatPrice(highP)}
-                            </>
-                          );
-                        }
-                        return (
-                          <>
-                            {formatPrice(projectedMove.projectedPrice)}{' '}
-                            <span className="text-[10px] sm:text-xs font-bold opacity-90">
-                              ({projectedMove.headline})
-                            </span>
-                          </>
-                        );
-                      })() : (
+                      {projectedMove?.direction !== 'FLAT' &&
+                      projectedMove?.extendedPrice != null &&
+                      projectedMove?.extendedMovePct != null ? (
+                        <>
+                          {formatPrice(projectedMove.extendedPrice)}{' '}
+                          <span className="text-[10px] sm:text-xs font-bold opacity-90">
+                            ({projectedMove.extendedMovePct > 0 ? '+' : ''}
+                            {projectedMove.extendedMovePct.toFixed(1)}%)
+                          </span>
+                        </>
+                      ) : projectedMove?.projectedPrice != null ? (
+                        <>
+                          {formatPrice(projectedMove.projectedPrice)}{' '}
+                          <span className="text-[10px] sm:text-xs font-bold opacity-90">
+                            ({projectedMove.headline})
+                          </span>
+                        </>
+                      ) : (
                         projectedMove?.headline || '0.0%'
                       )}
                     </div>
-                    <div className="text-[9px] text-slate-400 font-mono mt-0.5 truncate tabular-nums">
-                      {projectedMove?.direction === 'FLAT' ? (
-                        projectedMove.subtext
-                      ) : (
-                        <>
-                          {projectedMove?.projectedPrice != null ? `Mid ${formatPrice(projectedMove.projectedPrice)} (${projectedMove.headline})` : ''}
-                          {typeof data.probabilities?.predictionMaePct === 'number' && data.probabilities.predictionMaePct > 0
-                            ? ` · ±${data.probabilities.predictionMaePct.toFixed(1)}% err`
-                            : ''}
-                          {projectedMove?.extendedPrice != null && projectedMove?.extendedMovePct != null
-                            ? ` · Max: ${formatPrice(projectedMove.extendedPrice)} (${
-                                projectedMove.extendedMovePct > 0 ? '+' : ''
-                              }${projectedMove.extendedMovePct.toFixed(1)}%)`
-                            : ''}
-                        </>
-                      )}
-                    </div>
+                    <div className="text-[9px] font-mono mt-0.5" aria-hidden="true">&nbsp;</div>
                   </div>
                 </div>
               </div>

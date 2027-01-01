@@ -13,6 +13,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Send,
   Sparkles,
   Trash2,
   Volume2,
@@ -45,6 +46,11 @@ import {
 } from '../engine/aiMemoryStore';
 import { formatPrice } from '../engine/indicators';
 import { sanitizeHttpUrl } from '../engine/liveNewsFeed';
+import {
+  buildAlertNotificationPayload,
+  getNotificationPermissionStatus,
+  sendDeviceNotification,
+} from '../engine/deviceNotifications';
 
 interface AiMemoryAlertsDrawerProps {
   isOpen: boolean;
@@ -55,6 +61,7 @@ interface AiMemoryAlertsDrawerProps {
   lastCheckedAt?: number | null;
   onClose: () => void;
   onCheckNow: () => void;
+  onTestAlert?: (symbolHint?: string) => void;
   onOpenAnalyzer?: (symbol: string, holdDays: number) => void;
   onAskAiAlert?: (alert: PriceAlertItem) => void;
 }
@@ -112,14 +119,20 @@ export const AiMemoryAlertsDrawer: React.FC<AiMemoryAlertsDrawerProps> = ({
   lastCheckedAt,
   onClose,
   onCheckNow,
+  onTestAlert,
   onOpenAnalyzer,
   onAskAiAlert,
 }) => {
   const [tab, setTab] = useState<'memory' | 'alerts'>(initialTab);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => loadAlertSoundEnabled());
   const [notifPerm, setNotifPerm] = useState<NotificationPermission | 'unsupported'>(() =>
-    typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported'
+    getNotificationPermissionStatus()
   );
+  const [sendingNotif, setSendingNotif] = useState(false);
+  const [testFeedback, setTestFeedback] = useState<{
+    text: string;
+    tone: 'info' | 'success' | 'error';
+  } | null>(null);
 
   // Memory form
   const [memText, setMemText] = useState('');
@@ -146,8 +159,16 @@ export const AiMemoryAlertsDrawer: React.FC<AiMemoryAlertsDrawerProps> = ({
   React.useEffect(() => {
     if (isOpen) {
       setTab(initialTab);
+      setNotifPerm(getNotificationPermissionStatus());
     }
   }, [isOpen, initialTab]);
+
+  React.useEffect(() => {
+    if (!testFeedback) return;
+    const delay = testFeedback.tone === 'error' ? 6000 : 3800;
+    const timer = window.setTimeout(() => setTestFeedback(null), delay);
+    return () => window.clearTimeout(timer);
+  }, [testFeedback]);
 
   const activeAlerts = useMemo(() => alerts.filter((a) => a.status === 'ACTIVE'), [alerts]);
   const triggeredAlerts = useMemo(
@@ -166,13 +187,40 @@ export const AiMemoryAlertsDrawer: React.FC<AiMemoryAlertsDrawerProps> = ({
     saveAlertSoundEnabled(next);
   };
 
-  const handleRequestNotif = async () => {
-    if (typeof window === 'undefined' || !('Notification' in window)) return;
+  const handleSendDeviceNotification = async (specificAlert?: PriceAlertItem) => {
+    setSendingNotif(true);
     try {
-      const perm = await Notification.requestPermission();
-      setNotifPerm(perm);
-    } catch {
-      // ignore
+      const targetAlert = specificAlert || triggeredAlerts[0] || activeAlerts[0];
+      const typedSym = alertSymbol.trim().toUpperCase().replace(/^\$/, '');
+      const payload = specificAlert
+        ? buildAlertNotificationPayload(specificAlert)
+        : targetAlert && !typedSym
+        ? buildAlertNotificationPayload(targetAlert)
+        : {
+            title: typedSym ? `${typedSym} Alert · Maqsud Trading` : 'Maqsud Trading Alert',
+            body: typedSym
+              ? `Device notifications are active for ${typedSym} alerts.`
+              : activeAlerts.length > 0
+              ? `Device notifications are active (${activeAlerts.length} alert${activeAlerts.length === 1 ? '' : 's'} watching live).`
+              : 'Device notifications are active on this device.',
+            tag: `maqsud-device-notif-${typedSym || 'general'}`,
+            url: '/',
+          };
+
+      const result = await sendDeviceNotification(payload, {
+        requestPermissionIfNeeded: true,
+      });
+      setNotifPerm(result.permission);
+      setTestFeedback({
+        text: result.ok
+          ? specificAlert
+            ? `Sent ${specificAlert.symbol} alert to your device.`
+            : result.message
+          : result.message,
+        tone: result.ok ? 'success' : 'error',
+      });
+    } finally {
+      setSendingNotif(false);
     }
   };
 
@@ -538,7 +586,7 @@ export const AiMemoryAlertsDrawer: React.FC<AiMemoryAlertsDrawerProps> = ({
             <>
               {/* Alert controls */}
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
                     onClick={handleToggleSound}
@@ -551,30 +599,65 @@ export const AiMemoryAlertsDrawer: React.FC<AiMemoryAlertsDrawerProps> = ({
                     {soundEnabled ? <Volume2 className="w-3 h-3" /> : <VolumeX className="w-3 h-3" />}
                     <span>{soundEnabled ? 'Chime On' : 'Muted'}</span>
                   </button>
-                  {notifPerm === 'default' && (
+                  <button
+                    type="button"
+                    onClick={() => void handleSendDeviceNotification()}
+                    disabled={sendingNotif}
+                    className="px-2.5 py-1 rounded border bg-[#089981]/15 hover:bg-[#089981]/25 border-[#089981]/45 text-[#34D399] disabled:opacity-50 inline-flex items-center gap-1 cursor-pointer font-medium"
+                    title="Send a notification straight to your device"
+                  >
+                    <Send className="w-3 h-3" />
+                    <span>{sendingNotif ? 'Sending...' : 'Send Notification'}</span>
+                  </button>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {onTestAlert && (
                     <button
                       type="button"
-                      onClick={() => void handleRequestNotif()}
-                      className="px-2 py-1 rounded border bg-[#131722] border-[#363A45] text-[#D1D4DC] hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                      onClick={() => {
+                        onTestAlert(alertSymbol.trim().toUpperCase() || undefined);
+                        const parts = ['banner sent'];
+                        parts.push(soundEnabled ? 'chime played' : 'chime muted');
+                        parts.push(notifPerm === 'granted' ? 'device notification sent' : 'tap Send Notification to allow device alerts');
+                        setTestFeedback({
+                          text: `Test alert sent (${parts.join(', ')})`,
+                          tone: 'info',
+                        });
+                      }}
+                      className="px-2.5 py-1 rounded border bg-[#2962FF]/15 hover:bg-[#2962FF]/25 border-[#2962FF]/45 text-[#93C5FD] inline-flex items-center gap-1 cursor-pointer font-medium"
+                      title="Fire an in-app test alert banner and chime"
                     >
-                      <Bell className="w-3 h-3 text-[#FCD34D]" />
-                      <span>Desktop Popups</span>
+                      <BellRing className="w-3 h-3" />
+                      <span>Test Alert</span>
                     </button>
                   )}
+                  <button
+                    type="button"
+                    onClick={onCheckNow}
+                    disabled={checkingAlerts || activeAlerts.length === 0}
+                    className="px-2.5 py-1 rounded border bg-[#131722] hover:bg-[#2A2E39] border-[#363A45] text-[#D1D4DC] disabled:opacity-40 inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${checkingAlerts ? 'animate-spin' : ''}`} />
+                    <span>{checkingAlerts ? 'Checking...' : 'Check Now'}</span>
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={onCheckNow}
-                  disabled={checkingAlerts || activeAlerts.length === 0}
-                  className="px-2.5 py-1 rounded border bg-[#131722] hover:bg-[#2A2E39] border-[#363A45] text-[#D1D4DC] disabled:opacity-40 inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <RefreshCw className={`w-3 h-3 ${checkingAlerts ? 'animate-spin' : ''}`} />
-                  <span>{checkingAlerts ? 'Checking...' : 'Check Now'}</span>
-                </button>
               </div>
-              {lastCheckedAt ? (
+              {testFeedback ? (
+                <div
+                  className={`text-[10.5px] -mt-2 ${
+                    testFeedback.tone === 'success'
+                      ? 'text-[#34D399]'
+                      : testFeedback.tone === 'error'
+                      ? 'text-[#F87171]'
+                      : 'text-[#93C5FD]'
+                  }`}
+                >
+                  {testFeedback.text}
+                </div>
+              ) : lastCheckedAt ? (
                 <div className="text-[10.5px] text-[#5D606B] -mt-2">
                   Live monitor active · last checked {formatTimeAgo(lastCheckedAt)}
+                  {notifPerm === 'granted' ? ' · device notifications on' : ''}
                 </div>
               ) : null}
 
@@ -956,6 +1039,16 @@ export const AiMemoryAlertsDrawer: React.FC<AiMemoryAlertsDrawerProps> = ({
                           )}
                           <button
                             type="button"
+                            onClick={() => void handleSendDeviceNotification(alert)}
+                            disabled={sendingNotif}
+                            className="px-2 py-1 rounded bg-[#1E222D] hover:bg-[#2A2E39] border border-[#363A45] text-[10.5px] text-[#D1D4DC] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                            title="Send this alert as a notification to your device"
+                          >
+                            <Send className="w-3 h-3 text-[#34D399]" />
+                            <span>Notify</span>
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => rearmPriceAlert(alert.id)}
                             className="px-2 py-1 rounded bg-[#2A2E39] hover:bg-[#363A45] text-[10.5px] text-[#D1D4DC] inline-flex items-center gap-1 cursor-pointer"
                             title="Re-arm this alert"
@@ -1045,14 +1138,26 @@ export const AiMemoryAlertsDrawer: React.FC<AiMemoryAlertsDrawerProps> = ({
                             <p className="text-[11px] text-[#B2B5BE] truncate">{alert.note}</p>
                           )}
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => cancelPriceAlert(alert.id)}
-                          className="p-1 text-[#868993] hover:text-[#F23645] cursor-pointer shrink-0"
-                          title="Cancel alert"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => void handleSendDeviceNotification(alert)}
+                            disabled={sendingNotif}
+                            className="p-1 text-[#868993] hover:text-[#34D399] cursor-pointer disabled:opacity-50"
+                            title="Send this alert to your device"
+                            aria-label={`Send ${alert.symbol} alert notification to device`}
+                          >
+                            <Send className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => cancelPriceAlert(alert.id)}
+                            className="p-1 text-[#868993] hover:text-[#F23645] cursor-pointer"
+                            title="Cancel alert"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
                     );
                   })
