@@ -412,41 +412,6 @@ async function fetchWholeUniverseFromNasdaqApi(): Promise<StockUniverseItem[] | 
   }
 }
 
-async function fetchWholeUniverseFromNasdaqEtfApi(): Promise<StockUniverseItem[] | null> {
-  try {
-    const url = 'https://api.nasdaq.com/api/screener/etf?tableonly=true&limit=25000&offset=0&download=true';
-    const res = await fetch(url, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-        Accept: 'application/json, text/plain, */*',
-        Origin: 'https://www.nasdaq.com',
-        Referer: 'https://www.nasdaq.com/market-activity/etf',
-      },
-      signal: AbortSignal.timeout(6500),
-    });
-    if (!res.ok) return null;
-    const json: any = await res.json();
-    const rows = json?.data?.data?.rows ?? json?.data?.rows;
-    if (!Array.isArray(rows) || rows.length === 0) return null;
-
-    const parsed: StockUniverseItem[] = rows.map((r: any) => ({
-      Symbol: String(r.symbol || ''),
-      Name: String(r.companyName || r.name || ''),
-      Sector: 'ETFs',
-      Industry: 'Exchange Traded Fund',
-      Price: parseNumberField(r.lastSalePrice ?? r.lastsale),
-      ChangePct: parseNumberField(r.percentageChange ?? r.pctchange),
-      NetChange: parseNumberField(r.netChange ?? r.netchange),
-      IsEtf: true,
-    }));
-
-    const cleaned = cleanUniverseItems(parsed);
-    return cleaned.length > 200 ? cleaned : null;
-  } catch {
-    return null;
-  }
-}
-
 async function fetchWholeUniverseFromNasdaqTrader(): Promise<StockUniverseItem[] | null> {
   try {
     const headers = { 'User-Agent': 'Mozilla/5.0' };
@@ -656,9 +621,8 @@ export async function loadWholeUSStockUniverse(forceRefresh = false): Promise<Un
 
   inflightUniverseLoad = (async (): Promise<UniverseLoadResult> => {
     try {
-      const [nasdaqRes, nasdaqEtfRes, traderRes, githubRes, secRes, bundledRes] = await Promise.allSettled([
+      const [nasdaqRes, traderRes, githubRes, secRes, bundledRes] = await Promise.allSettled([
         fetchWholeUniverseFromNasdaqApi(),
-        fetchWholeUniverseFromNasdaqEtfApi(),
         fetchWholeUniverseFromNasdaqTrader(),
         fetchWholeUniverseFromGitHubMirror(),
         fetchWholeUniverseFromSecEdgar(),
@@ -666,17 +630,15 @@ export async function loadWholeUSStockUniverse(forceRefresh = false): Promise<Un
       ]);
 
       const nasdaqApiStocks = nasdaqRes.status === 'fulfilled' ? nasdaqRes.value : null;
-      const nasdaqApiEtfs = nasdaqEtfRes.status === 'fulfilled' ? nasdaqEtfRes.value : null;
       const traderStocks = traderRes.status === 'fulfilled' ? traderRes.value : null;
       const githubStocks = githubRes.status === 'fulfilled' ? githubRes.value : null;
       const secStocks = secRes.status === 'fulfilled' ? secRes.value : null;
       const bundledStocks = bundledRes.status === 'fulfilled' ? bundledRes.value : [];
 
       // Priority order preserves richest live Sector/Industry/Price/Volume metadata first,
-      // then live Nasdaq ETF quotes, then fills in full 15k+ ticker coverage via Trader/GitHub/SEC/snapshot
+      // then fills in full 15k+ ticker coverage via bundled snapshot even if Cloud Run blocks Nasdaq/SEC
       const combined = cleanUniverseItems([
         ...(nasdaqApiStocks || []),
-        ...(nasdaqApiEtfs || []),
         ...(traderStocks || []),
         ...(githubStocks || []),
         ...(secStocks || []),
@@ -684,7 +646,7 @@ export async function loadWholeUSStockUniverse(forceRefresh = false): Promise<Un
         ...US_MARKET_DIRECTORY,
       ]);
 
-      const liveSourcesCount = [nasdaqApiStocks, nasdaqApiEtfs, traderStocks, githubStocks, secStocks].filter(Boolean).length;
+      const liveSourcesCount = [nasdaqApiStocks, traderStocks, githubStocks, secStocks].filter(Boolean).length;
       if (combined.length > US_MARKET_DIRECTORY.length) {
         const source: UniverseLoadResult['source'] =
           liveSourcesCount >= 2 || bundledStocks.length > 500

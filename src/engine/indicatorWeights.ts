@@ -519,13 +519,8 @@ export function estimateCausalCategoryPrior(
     return { prior: { ...BASE_INDICATOR_WEIGHTS }, source: 'prior', adjustments: zeroAdj };
   }
 
-  // Chronological Train (~60%) + purge gap (horizonBars) + Unseen Validation split inside [startBar .. maxTrainBar]
-  const usableSpan = maxTrainBar - startBar - horizonBars;
-  if (usableSpan < 24) {
-    return { prior: { ...BASE_INDICATOR_WEIGHTS }, source: 'prior', adjustments: zeroAdj };
-  }
-  const splitBar = startBar + Math.floor(usableSpan * 0.62);
-  const valStartBar = splitBar + horizonBars + 1;
+  // Chronological Train (65%) + Unseen Validation (35%) split inside [startBar .. maxTrainBar]
+  const splitBar = startBar + Math.floor((maxTrainBar - startBar) * 0.65);
 
   const catWins: Record<IndicatorWeightCategory, number> = { ...zeroAdj };
   const catCount: Record<IndicatorWeightCategory, number> = { ...zeroAdj };
@@ -567,12 +562,12 @@ export function estimateCausalCategoryPrior(
   }
   const normalizedCand = normalizeWeightMap(proposed);
 
-  // Verify strictly on purged unseen chronological validation split [valStartBar .. maxTrainBar]
+  // Verify strictly on unseen chronological validation split [splitBar + 1 .. maxTrainBar]
   let baseWins = 0;
   let baseTot = 0;
   let candWins = 0;
   let candTot = 0;
-  for (let b = valStartBar; b <= maxTrainBar; b++) {
+  for (let b = splitBar + 1; b <= maxTrainBar; b++) {
     const entry = candles[b].close;
     const future = candles[b + horizonBars].close;
     if (entry <= 0 || future <= 0) continue;

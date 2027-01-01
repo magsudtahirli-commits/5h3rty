@@ -53,8 +53,13 @@ const HOLD_DAY_PRESETS: { label: string; days: number }[] = [
   { label: '30 Days', days: 30 },
 ];
 
-function sortScreenerRows(rows: ScreenerRow[]): ScreenerRow[] {
+function sortScreenerRows(rows: ScreenerRow[], prioritizeStrong = false): ScreenerRow[] {
   return [...rows].sort((a, b) => {
+    if (prioritizeStrong) {
+      const aStrong = a.Signal.includes('STRONG') ? 1 : 0;
+      const bStrong = b.Signal.includes('STRONG') ? 1 : 0;
+      if (bStrong !== aStrong) return bStrong - aStrong;
+    }
     if (b.RankScore !== a.RankScore) return b.RankScore - a.RankScore;
     if (b.Confidence !== a.Confidence) return b.Confidence - a.Confidence;
     return a.Ticker.localeCompare(b.Ticker);
@@ -202,9 +207,12 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
       const fallbackPrioritizeHighBeta =
         reqTargetPct >= (filterOptions.holdDays === 0 ? 1.5 : 5);
 
+      const prioritizeStrong =
+        filterOptions.signalChoice === '1' || filterOptions.signalChoice === '4';
       const buildMergedRows = () => {
-        const exactRows = sortScreenerRows(Array.from(seenMap.values()));
+        const exactRows = sortScreenerRows(Array.from(seenMap.values()), prioritizeStrong);
         if (closestPool.length === 0) return exactRows;
+        if (reqTargetPct > 0 && exactRows.length > 0) return exactRows;
         const needed = Math.max(0, 30 - exactRows.length);
         if (needed === 0) return exactRows;
         const extras = closestPool.filter((r) => !seenMap.has(r.Ticker)).slice(0, Math.max(30, needed));
@@ -213,6 +221,7 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
 
       const triggerClosestFallback = (currentExactRows: ScreenerRow[]) => {
         if (!usedStrictFilter || fallbackStarted) return;
+        if (reqTargetPct > 0 && currentExactRows.length > 0) return;
         const targetFillCount = Math.max(30 - currentExactRows.length, 0);
         if (targetFillCount <= 0) return;
         fallbackStarted = true;
@@ -220,12 +229,8 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
         const exactUpper = new Set(currentExactRows.map((r) => r.Ticker.toUpperCase()));
         const wantsStrong =
           filterOptions.signalChoice === '1' || filterOptions.signalChoice === '4';
-        const widenedChoice =
-          filterOptions.signalChoice === '1'
-            ? '2'
-            : filterOptions.signalChoice === '4'
-            ? '3'
-            : filterOptions.signalChoice;
+        if (wantsStrong && reqTargetPct === 0) return;
+        const widenedChoice = filterOptions.signalChoice;
         setFillingClosest(true);
         void (async () => {
           try {
@@ -278,7 +283,19 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
                 }
               }
             }
-            const ranked = Array.from(fMap.values());
+            const rawRanked = Array.from(fMap.values());
+            const ranked =
+              reqTargetPct > 0
+                ? rawRanked.filter((row) => {
+                    const potCap = Math.abs(row.PotentialMaxMovePct ?? 0);
+                    const projCap = Math.abs(row.ProjectedPricePct ?? row.ExpectedMovePct ?? 0);
+                    const calCap = Math.max(potCap, projCap);
+                    return (
+                      calCap >= reqTargetPct * 0.68 &&
+                      (potCap >= reqTargetPct * 0.72 || projCap >= Math.min(4.0, reqTargetPct * 0.16))
+                    );
+                  })
+                : rawRanked;
             ranked.sort((a, b) => {
               if (wantsStrong) {
                 const aStrong = a.Signal.includes('STRONG') ? 1 : 0;
@@ -286,6 +303,15 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
                 if (bStrong !== aStrong) return bStrong - aStrong;
               }
               if (reqTargetPct > 0) {
+                const aTarget = Math.max(
+                  Math.abs(a.PotentialMaxMovePct ?? 0),
+                  Math.abs(a.ProjectedPricePct ?? a.ExpectedMovePct ?? 0)
+                );
+                const bTarget = Math.max(
+                  Math.abs(b.PotentialMaxMovePct ?? 0),
+                  Math.abs(b.ProjectedPricePct ?? b.ExpectedMovePct ?? 0)
+                );
+                if (Math.abs(bTarget - aTarget) > 0.25) return bTarget - aTarget;
                 const aProj = Math.abs(a.ProjectedPricePct ?? a.ExpectedMovePct ?? 0);
                 const bProj = Math.abs(b.ProjectedPricePct ?? b.ExpectedMovePct ?? 0);
                 if (Math.abs(bProj - aProj) > 0.05) return bProj - aProj;
@@ -392,16 +418,9 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
               setScanStatus(
                 `Scanning ${nextOff.toLocaleString()} / ${latestProgress.total.toLocaleString()} (${holdHorizon.label})...`
               );
-              if (
-                seenMap.size === 0 &&
-                latestProgress.analyzed > 0 &&
-                reqTargetPct >= (filterOptions.holdDays === 0 ? 10 : 15)
-              ) {
-                triggerClosestFallback([]);
-              }
             } else {
               receivedDone = true;
-              const finalRows = sortScreenerRows(Array.from(seenMap.values()));
+              const finalRows = sortScreenerRows(Array.from(seenMap.values()), prioritizeStrong);
               const mergedFinal = buildMergedRows();
               const finalAnalyzed =
                 latestProgress.total > 0 && !evt.aborted ? latestProgress.total : latestProgress.analyzed;
@@ -419,7 +438,11 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
               );
               onUpdateTabTitle?.(`${defaultTitle} (${mergedFinal.length})`);
 
-              if (finalRows.length < 30 && (!evt.aborted || latestProgress.analyzed > 0)) {
+              const shouldFillClosest =
+                !evt.aborted &&
+                ((reqTargetPct > 0 && finalRows.length === 0) ||
+                  (reqTargetPct === 0 && finalRows.length < 30));
+              if (shouldFillClosest) {
                 triggerClosestFallback(finalRows);
               }
             }
@@ -527,7 +550,7 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
                 continue;
               }
             }
-            const finalRows = sortScreenerRows(Array.from(seenMap.values()));
+            const finalRows = sortScreenerRows(Array.from(seenMap.values()), prioritizeStrong);
             setResults(finalRows);
             setScanStatus(`Completed · ${finalRows.length} match(es)`);
             onUpdateTabTitle?.(`${defaultTitle} (${finalRows.length})`);
@@ -939,7 +962,7 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
               </div>
               <div
                 className="relative min-w-0"
-                title="Minimum AI estimated close % move"
+                title="Minimum AI target upside % (backed by historical horizon MFE)"
               >
                 <input
                   type="text"
@@ -954,7 +977,7 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
               </div>
             </div>
             <span className="text-[9.5px] text-slate-500">
-              Filter setups where the AI&apos;s estimated close move meets or exceeds your Min Gain %.
+              Filter setups whose achievable target upside (backed by historical horizon MFE) meets your Min Gain %.
             </span>
           </div>
 
@@ -1139,7 +1162,7 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
               {selectedVolRatings.length > 0
                 ? ` · Vol ${selectedVolRatings.join(',')}/10`
                 : ''}
-              {targetProfitPct.trim() ? ` · >= +${targetProfitPct}% Min Projected Move` : ''}
+              {targetProfitPct.trim() ? ` · >= +${targetProfitPct}% Min Target` : ''}
             </span>
           </div>
 
@@ -1167,7 +1190,7 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
                 <Filter className="w-5 h-5 text-amber-400/80" />
                 <span className="text-slate-200">
                   No stocks matched the filter ({holdHorizon.shortLabel}
-                  {targetProfitPct.trim() ? ` · >= +${targetProfitPct}% Min Projected Move` : ''}).
+                  {targetProfitPct.trim() ? ` · >= +${targetProfitPct}% Min Target` : ''}).
                 </span>
               </>
             ) : (
@@ -1356,6 +1379,14 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
                               </div>
                             );
                           })()}
+                          {closestFillCount > 0 &&
+                            !exactTickers.has(r.Ticker) &&
+                            targetProfitPct.trim() !== '' &&
+                            Number(targetProfitPct) > 0 && (
+                              <div className="text-[8.5px] text-amber-400/90 whitespace-nowrap">
+                                closest · &lt;+{targetProfitPct}%
+                              </div>
+                            )}
                         </td>
                         {(activeAsOfMs != null || results.some((row) => row.AsOfTime != null)) && (
                           <td

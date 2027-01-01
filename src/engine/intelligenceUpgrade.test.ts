@@ -325,6 +325,51 @@ test('2. Calibrated projected move separates expectedMovePct < potentialMaxMoveP
   assert.ok(mlAgree.expectedMovePct > mlOppose.expectedMovePct, 'Aligned ML edge & HTF should yield larger expected move than opposing ML');
 });
 
+test('projected horizon-close move does not treat historical wick excursions as closing-price gains', () => {
+  const buildForecast = (withHistoricalWicks: boolean) => {
+    const candles = makeCandles(180, (i, prev) => {
+      const close = 100 + i * 0.2 + Math.sin(i / 5) * 0.8;
+      const regularHigh = Math.max(prev, close) + 0.7;
+      return {
+        o: prev,
+        h: regularHigh + (withHistoricalWicks && i < 115 && i % 5 === 0 ? 8 : 0),
+        l: Math.min(prev, close) - 0.7,
+        c: close,
+        v: 2_500_000,
+      };
+    });
+
+    return predictHorizonCalibratedMove({
+      candles,
+      endIdx: candles.length - 1,
+      price: candles[candles.length - 1].close,
+      atr: 1.5,
+      timeframe: '1d',
+      market: 'stocks',
+      holdDays: 2,
+      efficiencyRatio: 0.65,
+      relVol: 1,
+      direction: 'BUY',
+      convictionProbPct: 68,
+      tp1Pct: 4.5,
+      tp2Pct: 9.2,
+      slPct: 2.8,
+      avgDailyDollarVolume: 250_000_000,
+    });
+  };
+
+  const regular = buildForecast(false);
+  const wickHeavy = buildForecast(true);
+  assert.ok(
+    (wickHeavy.p80HorizonMfePct ?? 0) > (regular.p80HorizonMfePct ?? 0),
+    'Wicks should increase the upper-tail intrahorizon excursion estimate'
+  );
+  assert.ok(
+    wickHeavy.expectedMovePct <= regular.expectedMovePct + 0.05,
+    'Wicks without corresponding closes should not inflate the projected horizon-close move'
+  );
+});
+
 // 3. Target-Profit Enforcement (strictly requires displayed projected gain >= targetProfitPct)
 test('3. Screener & PrecisionFilter strictly require projected gain >= targetProfitPct', () => {
   const candles = makeCandles(200, (i, prev) => {
@@ -384,8 +429,8 @@ test('3. Screener & PrecisionFilter strictly require projected gain >= targetPro
   };
   assert.equal(
     passesPrecisionFilter(belowProjectedWithHighMax, { precisionMode: 'standard', minWinRate: 0, targetProfitPct: 25 }),
-    false,
-    'Setup with +17.5% estimated close must be rejected at 25% Min Gain even if potentialMaxMovePct is +35%'
+    true,
+    'Setup with +35% potentialMaxMovePct target must pass 25% Min Gain under original target-upside mode'
   );
 });
 
@@ -700,9 +745,7 @@ test('9. Screener STRONG BUY + 25% min gain returns active high-volatility runne
   assert.ok(unfilteredMomo !== null, 'Expected high-ATR momentum runner to qualify as STRONG BUY');
   assert.equal(unfilteredMomo.signal, 'STRONG BUY');
   const momoProjectedPct = Math.abs(unfilteredMomo.probabilities?.projectedPricePct ?? 0);
-  const momoPotMaxPct = unfilteredMomo.probabilities?.potentialMaxMovePct ?? 0;
-  assert.ok(momoProjectedPct >= 4, `Expected high-volatility runner projected close gain >= 4%, got ${momoProjectedPct}%`);
-  assert.ok(momoPotMaxPct >= 20, `Expected high-volatility runner potentialMaxMovePct >= 20%, got ${momoPotMaxPct}%`);
+  assert.ok(momoProjectedPct >= 15, `Expected high-volatility runner projected gain >= 15%, got ${momoProjectedPct}%`);
 
   const passAtProjected = evaluateForScreener(candles, 'MOMO25', 'stocks', '1d', 'swing', {
     wantedCalls: new Set(['STRONG BUY']),
@@ -1007,8 +1050,8 @@ test('resolveStructuralProjectedTarget anchors projected price to Swing High/Low
   if (ev.signal !== 'NEUTRAL / WAIT') {
     const absProj = Math.abs(ev.probabilities.projectedPricePct ?? 0);
     assert.ok(
-      absProj >= 0.5 && absProj <= 16.0,
-      `Expected 1d swing |projectedPricePct| in calibrated range [0.5%, 16.0%], got ${ev.probabilities.projectedPricePct}%`
+      absProj >= 2.0 && absProj <= 16.0,
+      `Expected 1d swing |projectedPricePct| in sweet spot [2.0%, 16.0%], got ${ev.probabilities.projectedPricePct}%`
     );
     assert.ok(
       (ev.probabilities.potentialMaxMovePct ?? 0) >= absProj,

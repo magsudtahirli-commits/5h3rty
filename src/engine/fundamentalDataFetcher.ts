@@ -9,9 +9,9 @@ const USER_AGENT =
 const SEC_USER_AGENT = 'MaqsudTradingAI/1.0 (research@maqsudtrading.local)';
 
 const CACHE_TTL_MS = 10 * 60 * 1000;
-const NEGATIVE_TTL_MS = 10 * 60 * 1000;
+const NEGATIVE_TTL_MS = 3 * 60 * 1000;
 const CRUMB_TTL_MS = 25 * 60 * 1000;
-const MAX_CACHE_ENTRIES = 20000;
+const MAX_CACHE_ENTRIES = 6000;
 
 const rawCache = new Map<string, { timestamp: number; payload: RawFundamentalPayload }>();
 const secFactsCache = new Map<string, { timestamp: number; facts: SecExtractedFacts | null }>();
@@ -46,7 +46,6 @@ function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, limit = MAX_CACHE
 let yahooCookie: string | null = null;
 let yahooCrumb: string | null = null;
 let yahooCrumbFetchedAt = 0;
-let yahooCrumbCooldownUntil = 0;
 let crumbInflight: Promise<{ cookie: string; crumb: string } | null> | null = null;
 
 let secTickerMapPromise: Promise<Map<string, { cik: string; title: string }>> | null = null;
@@ -112,23 +111,16 @@ function sanitizeYahooCrumb(usedCrumb?: string | null): void {
   if (usedCrumb && yahooCrumb && usedCrumb !== yahooCrumb) {
     return;
   }
-  if (Date.now() - yahooCrumbFetchedAt < 5000) {
-    return;
-  }
   yahooCookie = null;
   yahooCrumb = null;
   yahooCrumbFetchedAt = 0;
 }
 
 export async function getYahooCrumbAndCookie(forceRefresh = false): Promise<{ cookie: string; crumb: string } | null> {
-  const now = Date.now();
-  if (!forceRefresh && yahooCookie && yahooCrumb && now - yahooCrumbFetchedAt < CRUMB_TTL_MS) {
+  if (!forceRefresh && yahooCookie && yahooCrumb && Date.now() - yahooCrumbFetchedAt < CRUMB_TTL_MS) {
     return { cookie: yahooCookie, crumb: yahooCrumb };
   }
-  if (crumbInflight) return crumbInflight;
-  if (now < yahooCrumbCooldownUntil) {
-    return yahooCookie && yahooCrumb ? { cookie: yahooCookie, crumb: yahooCrumb } : null;
-  }
+  if (crumbInflight && !forceRefresh) return crumbInflight;
 
   crumbInflight = (async () => {
     try {
@@ -157,17 +149,12 @@ export async function getYahooCrumbAndCookie(forceRefresh = false): Promise<{ co
             },
             signal: AbortSignal.timeout(4000),
           });
-          if (crumbRes.status === 429) {
-            yahooCrumbCooldownUntil = Date.now() + 10000;
-            continue;
-          }
           if (!crumbRes.ok) continue;
           const crumbText = (await crumbRes.text()).trim();
-          if (crumbText && !crumbText.includes('{') && !crumbText.includes('<') && !/too many/i.test(crumbText)) {
+          if (crumbText && !crumbText.includes('{') && !crumbText.includes('<')) {
             yahooCookie = rawCookieHeader;
             yahooCrumb = crumbText;
             yahooCrumbFetchedAt = Date.now();
-            yahooCrumbCooldownUntil = 0;
             return { cookie: yahooCookie, crumb: yahooCrumb };
           }
         } catch {
@@ -209,34 +196,16 @@ const QUOTE_SUMMARY_MODULES = [
   'recommendationTrend',
 ].join(',');
 
-const QUOTE_SUMMARY_LITE_MODULES = [
-  'assetProfile',
-  'price',
-  'summaryDetail',
-  'defaultKeyStatistics',
-  'financialData',
-  'earningsTrend',
-  'majorHoldersBreakdown',
-].join(',');
-
-let yahooHostCounter = 0;
-
 async function fetchYahooQuoteSummary(
-  symbol: string,
-  options: { lite?: boolean } = {}
+  symbol: string
 ): Promise<{ result: any | null; definiteNotFound: boolean }> {
-  const isLite = Boolean(options.lite);
-  const modules = isLite ? QUOTE_SUMMARY_LITE_MODULES : QUOTE_SUMMARY_MODULES;
-  const timeoutMs = isLite ? 2600 : 6500;
   let sawDefinite404 = false;
-  const startHost = yahooHostCounter++ % 2;
-  const hosts = ['query1.finance.yahoo.com', 'query2.finance.yahoo.com'];
-
   for (let attempt = 0; attempt < 2; attempt++) {
     const auth = await getYahooCrumbAndCookie(attempt > 0);
-    const host = hosts[(startHost + attempt) % hosts.length];
+    const hosts = ['query1.finance.yahoo.com', 'query2.finance.yahoo.com'];
+    const host = hosts[attempt % hosts.length];
     const crumbPart = auth ? `&crumb=${encodeURIComponent(auth.crumb)}` : '';
-    const url = `https://${host}/v10/finance/quoteSummary/${encodeURIComponent(symbol)}?modules=${modules}&formatted=false${crumbPart}`;
+    const url = `https://${host}/v10/finance/quoteSummary/${encodeURIComponent(symbol)}?modules=${QUOTE_SUMMARY_MODULES}&formatted=false${crumbPart}`;
 
     try {
       const headers: Record<string, string> = {
@@ -248,28 +217,17 @@ async function fetchYahooQuoteSummary(
       }
       const res = await fetch(url, {
         headers,
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.timeout(6500),
       });
       if (res.status === 401 || res.status === 403) {
         sanitizeYahooCrumb(auth?.crumb);
-        if (isLite && Date.now() < yahooCrumbCooldownUntil) {
-          return { result: null, definiteNotFound: false };
-        }
         continue;
-      }
-      if (res.status === 429) {
-        if (!isLite && attempt === 0) {
-          await new Promise<void>((resolve) => setTimeout(resolve, 250 + Math.floor(Math.random() * 350)));
-          continue;
-        }
-        return { result: null, definiteNotFound: false };
       }
       if (!res.ok) {
         if (res.status === 404) {
           sawDefinite404 = true;
           return { result: null, definiteNotFound: true };
         }
-        if (isLite) return { result: null, definiteNotFound: false };
         continue;
       }
       const json = await res.json();
@@ -280,8 +238,7 @@ async function fetchYahooQuoteSummary(
         return { result: null, definiteNotFound: true };
       }
     } catch {
-      if (isLite) return { result: null, definiteNotFound: false };
-      // retry once with fresh crumb / alternate host
+      // retry once with fresh crumb
     }
   }
   return { result: null, definiteNotFound: sawDefinite404 };
@@ -666,15 +623,12 @@ export async function fetchRawFundamentalPayload(
   options: { includeSec?: boolean; includePeers?: boolean; includeStatements?: boolean } = {}
 ): Promise<RawFundamentalPayload | null> {
   const symbol = rawSymbol.trim().toUpperCase().replace(/[^A-Z0-9.\-]/g, '');
-  if (!symbol || symbol.length > 8) {
+  if (!symbol || symbol.length > 7) {
     return null;
   }
 
-  const includeStatements = options.includeStatements !== false;
   const secRequested = options.includeSec !== false;
-  const cacheKey = includeStatements
-    ? `${symbol}:${secRequested ? 'sec' : 'nosec'}`
-    : `${symbol}:lite`;
+  const cacheKey = `${symbol}:${secRequested ? 'sec' : 'nosec'}`;
   const negAt = negativeCache.get(symbol);
   if (negAt && Date.now() - negAt < NEGATIVE_TTL_MS) {
     return null;
@@ -682,12 +636,6 @@ export async function fetchRawFundamentalPayload(
   const secCached = rawCache.get(`${symbol}:sec`);
   if (secCached && Date.now() - secCached.timestamp < CACHE_TTL_MS) {
     return secCached.payload;
-  }
-  if (!includeStatements) {
-    const nosecCached = rawCache.get(`${symbol}:nosec`);
-    if (nosecCached && Date.now() - nosecCached.timestamp < CACHE_TTL_MS) {
-      return nosecCached.payload;
-    }
   }
   const cached = rawCache.get(cacheKey);
   if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
@@ -699,14 +647,14 @@ export async function fetchRawFundamentalPayload(
 
   const task = (async (): Promise<RawFundamentalPayload | null> => {
     const [qsWrap, sec, recPeers] = await Promise.all([
-      fetchYahooQuoteSummary(symbol, { lite: !includeStatements }),
+      fetchYahooQuoteSummary(symbol),
       secRequested ? fetchSecCompanyFacts(symbol) : Promise.resolve(null),
       options.includePeers !== false ? fetchYahooPeerSymbols(symbol) : Promise.resolve([]),
     ]);
     const qs = qsWrap.result;
 
     if (!qs && !sec) {
-      if (qsWrap.definiteNotFound && (secRequested || !includeStatements)) {
+      if (qsWrap.definiteNotFound && secRequested) {
         setBoundedMap(negativeCache, symbol, Date.now());
       }
       return null;
@@ -753,7 +701,7 @@ export async function fetchRawFundamentalPayload(
       numOrNull(fin?.currentPrice) ??
       numOrNull(priceMod?.regularMarketPrice) ??
       numOrNull(detail?.previousClose);
-    if (price === null && includeStatements) {
+    if (price === null) {
       price = await fetchYahooLatestChartPrice(symbol);
     }
 

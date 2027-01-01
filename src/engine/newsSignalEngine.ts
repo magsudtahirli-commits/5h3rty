@@ -126,14 +126,12 @@ function mapScoreToCombinedSignal(
   confidence: number,
   alignment: NewsCombinedSignalReport['alignment']
 ): SignalType {
-  const canStrongTrigger =
-    alignment !== 'DIVERGES_FROM_TECHNICAL' &&
-    (alignment !== 'BREAKS_NEUTRAL_TIE' || confidence >= 68);
-  if (score >= 3 && canStrongTrigger && confidence >= 58) {
+  const canStrongTrigger = alignment !== 'DIVERGES_FROM_TECHNICAL';
+  if (score >= 3 && canStrongTrigger && confidence >= 38) {
     return 'STRONG BUY';
   }
   if (score >= 1) return 'BUY / BULLISH BIAS';
-  if (score <= -3 && canStrongTrigger && confidence >= 58) {
+  if (score <= -3 && canStrongTrigger && confidence >= 38) {
     return 'STRONG SELL';
   }
   if (score <= -1) return 'SELL / BEARISH BIAS';
@@ -193,21 +191,6 @@ function adjustProbabilitiesForCombinedSignal(
     if (combinedSignal.includes('BUY')) buy = Math.max(1, buy + diff);
     else if (combinedSignal.includes('SELL')) sell = Math.max(1, sell + diff);
     else noTrade = Math.max(1, noTrade + diff);
-  }
-
-  // Keep probabilities strictly aligned whenever a guard forces NEUTRAL / WAIT.
-  if (combinedSignal === 'NEUTRAL / WAIT') {
-    while (noTrade <= Math.max(buy, sell)) {
-      if (buy >= sell && buy > 2) {
-        buy -= 1;
-        noTrade += 1;
-      } else if (sell > 2) {
-        sell -= 1;
-        noTrade += 1;
-      } else {
-        break;
-      }
-    }
   }
 
   const predictedDirection: 'BUY' | 'SELL' | 'NO TRADE' = combinedSignal.includes('BUY')
@@ -480,8 +463,6 @@ export function combineTechnicalAndNewsSignal(
   let confidenceDelta = 0;
   let combinedConfidence = techConfidence;
   let combinedSignal: SignalType = techSignal;
-  let rejectionCaution: string | null = null;
-  let rejectionFlippedNeutral = false;
 
   if (newsBias !== 'NEUTRAL') {
     if (techScore === 0) {
@@ -539,95 +520,12 @@ export function combineTechnicalAndNewsSignal(
 
     combinedConfidence = clamp(Math.round(techConfidence + confidenceDelta), 20, 95);
     combinedSignal = mapScoreToCombinedSignal(combinedScore, combinedConfidence, alignment);
-
-    // Guard against "sell-the-news" traps: bullish headlines cannot turn an active selling
-    // rejection candle or a weak-history ticker straight into a STRONG BUY.
-    // When indicator consensus is decisive (margin >= 4), cap conviction to BIAS instead of
-    // wiping the setup to NEUTRAL / WAIT or falsely claiming news conflicts with matching technicals.
-    const hasSellRejection = (evaluation.warnings || []).some((w) =>
-      /active selling rejection off high/i.test(w)
-    );
-    const hasBuyRejection = (evaluation.warnings || []).some((w) =>
-      /active buying rejection off low/i.test(w)
-    );
-    const hasWeakBacktest =
-      Boolean(evaluation.backtest) &&
-      evaluation.backtest.tradesCount >= 5 &&
-      evaluation.backtest.winRate < 40 &&
-      (evaluation.backtest.expectancyPct ?? 0) < 0;
-
-    const tally = evaluation.signalTally;
-    const bullMargin = tally ? tally.bullishCount - tally.bearishCount : 0;
-    const bearMargin = tally ? tally.bearishCount - tally.bullishCount : 0;
-    const strongBullConsensus = Boolean(tally && tally.winner === 'BULLISH' && bullMargin >= 4);
-    const strongBearConsensus = Boolean(tally && tally.winner === 'BEARISH' && bearMargin >= 4);
-    const newsMatchesTech =
-      (newsBias === 'BULLISH' && techScore > 0) ||
-      (newsBias === 'BEARISH' && techScore < 0);
-
-    if (
-      newsBias === 'BULLISH' &&
-      (hasSellRejection || hasWeakBacktest) &&
-      (combinedSignal === 'STRONG BUY' || (hasSellRejection && combinedSignal === 'BUY / BULLISH BIAS'))
-    ) {
-      if (hasSellRejection && !strongBullConsensus) {
-        combinedSignal = 'NEUTRAL / WAIT';
-        combinedScore = 0;
-        combinedConfidence = clamp(Math.min(combinedConfidence, techConfidence), 20, 52);
-        rejectionFlippedNeutral = true;
-        if (!newsMatchesTech) {
-          alignment = 'DIVERGES_FROM_TECHNICAL';
-        }
-        rejectionCaution =
-          'Candle Rejection Caution: Active selling rejection off high tempers BULLISH headline flow — standing aside for confirmation.';
-      } else {
-        combinedSignal = 'BUY / BULLISH BIAS';
-        combinedScore = Math.max(1, Math.min(2, combinedScore));
-        combinedConfidence = clamp(
-          Math.min(combinedConfidence, techConfidence + (hasSellRejection ? 2 : 4)),
-          20,
-          62
-        );
-        if (hasSellRejection) {
-          rejectionCaution = `Candle Rejection Caution: Active selling rejection off high tempers BULLISH headline flow — conviction capped at BUY / BULLISH BIAS while indicators stay bullish (${tally?.bullishCount ?? 0} vs ${tally?.bearishCount ?? 0}).`;
-        }
-      }
-    } else if (
-      newsBias === 'BEARISH' &&
-      (hasBuyRejection || hasWeakBacktest) &&
-      (combinedSignal === 'STRONG SELL' || (hasBuyRejection && combinedSignal === 'SELL / BEARISH BIAS'))
-    ) {
-      if (hasBuyRejection && !strongBearConsensus) {
-        combinedSignal = 'NEUTRAL / WAIT';
-        combinedScore = 0;
-        combinedConfidence = clamp(Math.min(combinedConfidence, techConfidence), 20, 52);
-        rejectionFlippedNeutral = true;
-        if (!newsMatchesTech) {
-          alignment = 'DIVERGES_FROM_TECHNICAL';
-        }
-        rejectionCaution =
-          'Candle Rejection Caution: Active buying rejection off low tempers BEARISH headline flow — standing aside for confirmation.';
-      } else {
-        combinedSignal = 'SELL / BEARISH BIAS';
-        combinedScore = Math.min(-1, Math.max(-2, combinedScore));
-        combinedConfidence = clamp(
-          Math.min(combinedConfidence, techConfidence + (hasBuyRejection ? 2 : 4)),
-          20,
-          62
-        );
-        if (hasBuyRejection) {
-          rejectionCaution = `Candle Rejection Caution: Active buying rejection off low tempers BEARISH headline flow — conviction capped at SELL / BEARISH BIAS while indicators stay bearish (${tally?.bearishCount ?? 0} vs ${tally?.bullishCount ?? 0}).`;
-        }
-      }
-    }
   }
 
   const combinedGrade = classifyCombinedGrade(combinedConfidence, Math.abs(combinedScore));
 
   let reactionLabel = 'Monitor Neutral Headlines';
-  if (rejectionFlippedNeutral) {
-    reactionLabel = 'Headline vs. Candle Rejection';
-  } else if (alignment === 'NEWS_CATALYST_OVERRIDE') {
+  if (alignment === 'NEWS_CATALYST_OVERRIDE') {
     reactionLabel = 'Breaking News Override';
   } else if (alignment === 'CONFIRMS_TECHNICAL') {
     reactionLabel = newsImpactLevel === 'HIGH' ? 'High-Impact Catalyst Surge' : 'Catalyst + Technical Alignment';
@@ -650,9 +548,7 @@ export function combineTechnicalAndNewsSignal(
       : '';
 
   let summary = '';
-  if (rejectionFlippedNeutral) {
-    summary = `${newsBias} news catalyst (${topCatType})${priceTag} met an active ${newsBias === 'BULLISH' ? 'selling' : 'buying'} rejection candle on borderline technicals (${techSignal}) → Combined ${combinedSignal} (${combinedConfidence}% conf); await confirmation.`;
-  } else if (alignment === 'NEWS_CATALYST_OVERRIDE') {
+  if (alignment === 'NEWS_CATALYST_OVERRIDE') {
     summary = `High-impact breaking ${newsBias.toLowerCase()} catalyst (${topCatType})${priceTag} overrode the lagging ${techSignal} technical setup → Combined ${combinedSignal} (${combinedScore > 0 ? `+${combinedScore}` : combinedScore}, ${combinedConfidence}% conf).`;
   } else if (alignment === 'CONFIRMS_TECHNICAL') {
     summary = `${directItems.length} direct ${newsBias.toLowerCase()} news catalyst(s) (${topCatType})${priceTag} reinforce the ${techSignal} technical setup → Combined ${combinedSignal} (${combinedScore > 0 ? `+${combinedScore}` : combinedScore}, ${combinedConfidence}% conf).`;
@@ -703,9 +599,8 @@ export function combineTechnicalAndNewsSignal(
           projectedPricePct: 0,
         };
       }
-      executionPlan = rejectionFlippedNeutral
-        ? 'Stand aside (NO TRADE) — active candle rejection conflicts with headline flow; await confirmation.'
-        : 'Stand aside (NO TRADE) — technical setup and live news catalyst are in direct conflict; await confirmation.';
+      executionPlan =
+        'Stand aside (NO TRADE) — technical setup and live news catalyst are in direct conflict; await confirmation.';
     }
   } else {
     const isLong = combinedSignal.includes('BUY');
@@ -773,9 +668,6 @@ export function combineTechnicalAndNewsSignal(
 
   const updatedReasons = [newsReason, ...(evaluation.reasons || [])];
   const updatedWarnings = [...(evaluation.warnings || [])];
-  if (rejectionCaution) {
-    updatedWarnings.unshift(rejectionCaution);
-  }
   if (alignment === 'DIVERGES_FROM_TECHNICAL') {
     updatedWarnings.unshift(
       `News Divergence: ${newsBias} headline flow conflicts with ${techSignal} technicals — size cautiously.`
@@ -791,9 +683,7 @@ export function combineTechnicalAndNewsSignal(
     verdict: `${evaluation.symbol} (${reactionLabel}): ${techSignal} technicals (score ${techScore > 0 ? `+${techScore}` : techScore}) + ${newsBias} live news (${directItems.length} catalyst${directItems.length > 1 ? 's' : ''}) → Combined ${combinedSignal} (Grade ${combinedGrade}, ${combinedConfidence}% conf).`,
     executionPlan,
     riskWarning:
-      alignment === 'DIVERGES_FROM_TECHNICAL' ||
-      alignment === 'NEWS_CATALYST_OVERRIDE' ||
-      Boolean(rejectionCaution)
+      alignment === 'DIVERGES_FROM_TECHNICAL' || alignment === 'NEWS_CATALYST_OVERRIDE'
         ? updatedWarnings[0]
         : evaluation.deskSummary?.riskWarning ||
           'Monitor incoming headline volatility alongside structural pivot invalidation.',
@@ -808,7 +698,7 @@ export function combineTechnicalAndNewsSignal(
     catalystStrength,
     newsBias,
     newsScoreDelta,
-    confidenceDelta: combinedConfidence - techConfidence,
+    confidenceDelta,
     newsImpactLevel,
     reactionLabel,
     priceReactionPct,

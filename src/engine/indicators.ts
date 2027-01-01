@@ -5477,7 +5477,7 @@ function runEvaluationPipeline(
         ubEffectiveMax < targetProfitPct * 0.85 ||
         (ubMax * 0.5 < targetProfitPct * 0.30 && ubExp * 1.15 < targetProfitPct * 0.05);
       const ubRequiredP80 =
-        targetProfitPct * (ubExpInt >= 0.44 ? 0.42 : ubExpInt >= 0.30 ? 0.50 : 0.65);
+        targetProfitPct * (ubExpInt >= 0.50 ? 0.50 : ubExpInt >= 0.35 ? 0.60 : 0.70);
       const ubFailEmpirical =
         ubP80 !== null && ubP80 !== undefined && Number.isFinite(ubP80) && ubP80 < ubRequiredP80;
       if (ubFailTarget || ubFailEmpirical) {
@@ -5767,14 +5767,18 @@ function runEvaluationPipeline(
           (snap.rawScore >= 0.90 && tallyMargin >= 1 && winningSignalCount >= 3));
       const mlOpposesBullStrong =
         mlReliable &&
-        mlMetrics.oosSamples >= 20 &&
-        mlMetrics.brierScore <= 0.27 &&
-        tallyMargin < 4 &&
-        pureMlEdge <= -14;
+        mlMetrics.oosSamples >= 18 &&
+        mlMetrics.brierScore <= 0.25 &&
+        ((tallyMargin < 4 && pureMlEdge <= -12) ||
+          (mlMetrics.oosAccuracy >= 58 && pureMlEdge <= -14));
       const mlOpposesBullMod =
         mlReliable &&
         mlMetrics.oosSamples >= 20 &&
         pureMlEdge <= -8;
+      const mlConfirmsStrongBull =
+        !mlReliable ||
+        mlMetrics.oosSamples < 15 ||
+        pureMlEdge >= 8;
       const riskOffBelowEma200 =
         macroIsRiskOff &&
         tradeStyle === 'swing' &&
@@ -5792,6 +5796,7 @@ function runEvaluationPipeline(
         (lastAdx < 12 || isExtended4hSpike || moderateBull || capExtendedBull);
       if (
         isStrongBull &&
+        mlConfirmsStrongBull &&
         !moderateBull &&
         !mlOpposesBullMod &&
         !riskOffBelowEma200 &&
@@ -5833,19 +5838,26 @@ function runEvaluationPipeline(
       );
     }
   } else if (signalTally.winner === 'BEARISH') {
+    const mlOpposesFlipLong =
+      mlReliable &&
+      mlMetrics.oosSamples >= 15 &&
+      mlMetrics.oosAccuracy >= 56 &&
+      pureMlEdge <= -10;
     const bullPullbackFlip =
-      (tallyMargin <= 2 && snap.rawScore >= 0.85) ||
-      (lastRow.emaSlow !== undefined &&
-        price > lastRow.emaSlow &&
-        ((tallyMargin <= 2 && snap.rawScore > 0.3) ||
-          (distEma200AtrDir > 1.8 && snap.rawScore > 0.2)));
+      !mlOpposesFlipLong &&
+      ((tallyMargin <= 2 && snap.rawScore >= 0.85) ||
+        (lastRow.emaSlow !== undefined &&
+          price > lastRow.emaSlow &&
+          ((tallyMargin <= 2 && snap.rawScore > 0.3) ||
+            (distEma200AtrDir > 1.8 && snap.rawScore > 0.2))));
     const deepOversoldBounceFlip =
-      isStrongOversoldRebound ||
-      (distEma200AtrDir < -3.2 &&
-        lastRsi < 38 &&
-        tallyMargin <= 2 &&
-        snap.rawScore >= 0.45) ||
-      (distEma200AtrDir < -3.8 && (snap.rawScore >= 0.45 || roc10Dir >= 2.5));
+      !mlOpposesFlipLong &&
+      (isStrongOversoldRebound ||
+        (distEma200AtrDir < -3.2 &&
+          lastRsi < 38 &&
+          tallyMargin <= 2 &&
+          snap.rawScore >= 0.45) ||
+        (distEma200AtrDir < -3.8 && (snap.rawScore >= 0.45 || roc10Dir >= 2.5)));
 
     if (bullPullbackFlip || deepOversoldBounceFlip) {
       snap.score = 1;
@@ -5893,14 +5905,18 @@ function runEvaluationPipeline(
           (snap.rawScore <= -0.90 && tallyMargin >= 1 && winningSignalCount >= 3));
       const mlOpposesBearStrong =
         mlReliable &&
-        mlMetrics.oosSamples >= 20 &&
-        mlMetrics.brierScore <= 0.27 &&
-        tallyMargin < 4 &&
-        pureMlEdge >= 14;
+        mlMetrics.oosSamples >= 18 &&
+        mlMetrics.brierScore <= 0.25 &&
+        ((tallyMargin < 4 && pureMlEdge >= 12) ||
+          (mlMetrics.oosAccuracy >= 58 && pureMlEdge >= 14));
       const mlOpposesBearMod =
         mlReliable &&
         mlMetrics.oosSamples >= 20 &&
         pureMlEdge >= 8;
+      const mlConfirmsStrongBear =
+        !mlReliable ||
+        mlMetrics.oosSamples < 15 ||
+        pureMlEdge <= -8;
       const moderateBear =
         (mlReliable && mlMetrics.oosAccuracy >= 68 && pureMlEdge >= 35) ||
         mlOpposesBearStrong;
@@ -5930,7 +5946,7 @@ function runEvaluationPipeline(
             ? 'RISK_ON macro regime above EMA200 — wait for breakdown confirmation before shorting'
             : `ML model strongly opposes short (${mlMetrics.oosAccuracy}% OOS) — wait for confirmation`
         );
-      } else if (isStrongBear && !moderateBear && !mlOpposesBearMod && !riskOffBearSqueezeWarn && !lowRsiBearWarn) {
+      } else if (isStrongBear && mlConfirmsStrongBear && !moderateBear && !mlOpposesBearMod && !riskOffBearSqueezeWarn && !lowRsiBearWarn) {
         snap.score = -Math.min(5, Math.max(3, Math.round(winningSignalCount * 0.55)));
         snap.signal = 'STRONG SELL';
       } else {
@@ -6133,12 +6149,43 @@ function runEvaluationPipeline(
     probabilities.predictedDirection = reconciledDirection;
     const horizonCal = projBreakdown.expectedMovePct > 0 ? projBreakdown.expectedMovePct : candidateExpectedAbsPct;
     const mlMove = probabilities.expectedMovePct > 0 ? probabilities.expectedMovePct : 0;
+    const boundedCand =
+      projBreakdown.expectedMovePct > 0
+        ? Math.min(candidateExpectedAbsPct, horizonCal * 1.65)
+        : candidateExpectedAbsPct;
+    const hasReliableMlMove =
+      mlMove > 0 &&
+      mlMetrics.enabled &&
+      mlMetrics.oosSamples >= 15 &&
+      mlMetrics.oosAccuracy >= 52 &&
+      mlMetrics.overfitRisk !== 'HIGH';
+    const boundedMl =
+      projBreakdown.expectedMovePct > 0 ? Math.min(mlMove, horizonCal * 1.65) : mlMove;
     let baseCalibrated =
       projBreakdown.expectedMovePct > 0
-        ? horizonCal
-        : mlMove > 0
-        ? 0.88 * horizonCal + 0.12 * mlMove
+        ? hasReliableMlMove
+          ? 0.90 * horizonCal + 0.05 * boundedCand + 0.05 * boundedMl
+          : 0.94 * horizonCal + 0.06 * boundedCand
+        : hasReliableMlMove
+        ? 0.76 * horizonCal + 0.24 * boundedMl
         : horizonCal;
+    // Scale forecast magnitude lightly on confirmation and sharply on opposition without distorting calibrated Ridge scale
+    const mlDirReliable =
+      mlMetrics.enabled &&
+      mlMetrics.oosSamples >= 15 &&
+      mlMetrics.oosAccuracy >= 52 &&
+      mlMetrics.overfitRisk !== 'HIGH' &&
+      typeof mlEdgeSignedPct === 'number' &&
+      Number.isFinite(mlEdgeSignedPct);
+    if (mlDirReliable) {
+      if (mlEdgeSignedPct! < -4) {
+        const oppDamp = Math.min(1.0, Math.max(0.15, 1 + (mlEdgeSignedPct! + 4) / 36));
+        baseCalibrated *= oppDamp;
+      } else if (mlEdgeSignedPct! >= 12 && mlMetrics.oosAccuracy >= 62) {
+        const confBoost = Math.min(1.10, Math.max(1.0, 1 + (mlEdgeSignedPct! - 12) / 280));
+        baseCalibrated *= confBoost;
+      }
+    }
     if (probabilities.potentialMaxMovePct !== null && probabilities.potentialMaxMovePct > 0) {
       baseCalibrated = Math.min(baseCalibrated, probabilities.potentialMaxMovePct * 0.92);
     }
@@ -6176,8 +6223,8 @@ function runEvaluationPipeline(
     const cappedStructAbs = Math.min(structAbs, calibratedAbsMove * 1.25, potMax * 0.78);
     let unifiedAbs =
       expIntVal >= 0.60
-        ? 0.85 * calibratedAbsMove + 0.15 * cappedStructAbs
-        : 0.92 * calibratedAbsMove + 0.08 * cappedStructAbs;
+        ? 0.90 * calibratedAbsMove + 0.10 * cappedStructAbs
+        : 0.95 * calibratedAbsMove + 0.05 * cappedStructAbs;
 
     if (activePlan.tpPct !== null && Number.isFinite(activePlan.tpPct) && activePlan.tpPct > 0) {
       unifiedAbs = Math.min(unifiedAbs, activePlan.tpPct);
@@ -6210,7 +6257,13 @@ function runEvaluationPipeline(
   // Lossless Screener early-exit right before running backtest & desk summary
   if (isScreener) {
     const calProjPct = Math.abs(probabilities.projectedPricePct ?? 0);
-    const calEstClosePct = Math.max(calProjPct, probabilities.expectedMovePct ?? 0);
+    const maxReachableTargetPct = Math.max(
+      calProjPct,
+      probabilities.expectedMovePct ?? 0,
+      probabilities.potentialMaxMovePct ?? 0,
+      plan.tpPct ?? 0,
+      plan.tp2Pct ?? 0
+    );
     const finalSlPct = plan.slPct;
     let skipScreenerBacktest = false;
 
@@ -6259,7 +6312,7 @@ function runEvaluationPipeline(
         snap.score,
         htfAligned,
         plan.riskReward ?? 0,
-        calEstClosePct,
+        maxReachableTargetPct,
         finalSlPct,
         true,
         hasHardRiskWarnings(snap.warnings),

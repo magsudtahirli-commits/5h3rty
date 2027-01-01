@@ -87,9 +87,7 @@ export const FundamentalScreenerView: React.FC<FundamentalScreenerViewProps> = (
   const [minRoic, setMinRoic] = useState('');
   const [maxDebtToEbitda, setMaxDebtToEbitda] = useState('');
   const [universeScope, setUniverseScope] = useState<'whole_market' | 'benchmark'>('whole_market');
-  const [includeAllSecurities, setIncludeAllSecurities] = useState<boolean>(true);
-  const [universeCounts, setUniverseCounts] = useState<{ total: number; active: number } | null>(null);
-  const [universeCountLabel, setUniverseCountLabel] = useState<string>('All 15,000+ US Exchange Securities (NYSE / NASDAQ / AMEX)');
+  const [universeCountLabel, setUniverseCountLabel] = useState<string>('Whole US Stock Market (NYSE / NASDAQ / AMEX)');
   const [customTickers, setCustomTickers] = useState('');
   const [sortBy, setSortBy] = useState<FundamentalSortBy>('highest_score');
 
@@ -109,9 +107,8 @@ export const FundamentalScreenerView: React.FC<FundamentalScreenerViewProps> = (
       .then((data: { activeStocks?: number; totalStocks?: number } | null) => {
         if (!cancelled && data && typeof data.totalStocks === 'number') {
           const activeCount = typeof data.activeStocks === 'number' && data.activeStocks > 0 ? data.activeStocks : data.totalStocks;
-          setUniverseCounts({ total: data.totalStocks, active: activeCount });
           setUniverseCountLabel(
-            `All ${data.totalStocks.toLocaleString()} US Exchange Securities (${activeCount.toLocaleString()} w/ Directory Price/Vol)`
+            `${activeCount.toLocaleString()} Active US Exchange Stocks (${data.totalStocks.toLocaleString()} Total Directory)`
           );
         }
       })
@@ -176,7 +173,6 @@ export const FundamentalScreenerView: React.FC<FundamentalScreenerViewProps> = (
       maxDebtToEbitda: maxDebtToEbitda.trim() === '' ? null : Number(maxDebtToEbitda),
       tickers: customTickers.trim(),
       universeScope,
-      includeAllSecurities: universeScope === 'whole_market' ? includeAllSecurities : false,
       sortBy,
     };
 
@@ -189,20 +185,8 @@ export const FundamentalScreenerView: React.FC<FundamentalScreenerViewProps> = (
       let receivedDone = false;
       let consecutiveErrors = 0;
       let chunkIndex = 0;
-      const scanStartedAt = Date.now();
       const MAX_CONSECUTIVE_ERRORS = 5;
-      const getMaxChunks = () => Math.max(400, Math.ceil((latestProgress.total || 20000) / 100) + 200);
-
-      const formatRateSuffix = (analyzed: number, total: number) => {
-        const elapsedSec = Math.max(0.5, (Date.now() - scanStartedAt) / 1000);
-        const rate = analyzed / elapsedSec;
-        if (!Number.isFinite(rate) || rate < 1 || analyzed < 20) return '';
-        const remainingSec = total > analyzed ? Math.max(0, Math.round((total - analyzed) / rate)) : 0;
-        const eta = remainingSec >= 60 ? `${Math.floor(remainingSec / 60)}m ${remainingSec % 60}s` : `${remainingSec}s`;
-        return total > analyzed
-          ? ` · ${Math.round(rate)}/s · ETA ~${eta}`
-          : ` · ${Math.round(rate)}/s`;
-      };
+      const MAX_CHUNKS = 250;
 
       const sleepAbortable = (ms: number) =>
         new Promise<void>((resolve) => {
@@ -228,18 +212,13 @@ export const FundamentalScreenerView: React.FC<FundamentalScreenerViewProps> = (
           total: latestProgress.total,
           matches: seenMap.size,
         });
-        if (latestProgress.total > 0 && latestProgress.analyzed > 0) {
-          setScanStatus(
-            `Scanning ${latestProgress.analyzed.toLocaleString()} / ${latestProgress.total.toLocaleString()} US securities${formatRateSuffix(latestProgress.analyzed, latestProgress.total)}`
-          );
-        }
         if (pendingSort) {
           pendingSort = false;
           setRows(sortFundamentalRows(Array.from(seenMap.values()), sortBy));
         }
       };
 
-      while (!controller.signal.aborted && !receivedDone && chunkIndex < getMaxChunks()) {
+      while (!controller.signal.aborted && !receivedDone && chunkIndex < MAX_CHUNKS) {
         chunkIndex++;
         let chunkHasMore = false;
         try {
@@ -249,7 +228,7 @@ export const FundamentalScreenerView: React.FC<FundamentalScreenerViewProps> = (
             body: JSON.stringify({
               ...basePayload,
               startOffset,
-              chunkMs: 25000,
+              chunkMs: 20000,
               omitDoneRows: true,
             }),
             signal: controller.signal,
@@ -283,7 +262,7 @@ export const FundamentalScreenerView: React.FC<FundamentalScreenerViewProps> = (
               startOffset = nextOff;
               commitStreamingState(true);
               setScanStatus(
-                `Scanning ${nextOff.toLocaleString()} / ${latestProgress.total.toLocaleString()} US securities${formatRateSuffix(nextOff, latestProgress.total)}`
+                `Scanning fundamentals ${nextOff.toLocaleString()} / ${latestProgress.total.toLocaleString()} US stocks...`
               );
             } else {
               receivedDone = true;
@@ -699,45 +678,25 @@ export const FundamentalScreenerView: React.FC<FundamentalScreenerViewProps> = (
           <div className="inline-flex rounded-lg bg-[#131722] border border-[#22293a] p-0.5 font-mono text-[10.5px] shrink-0">
             <button
               type="button"
-              onClick={() => {
-                setUniverseScope('whole_market');
-                setIncludeAllSecurities(true);
-              }}
+              onClick={() => setUniverseScope('whole_market')}
               className={`px-2.5 py-1 rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                universeScope === 'whole_market' && includeAllSecurities
+                universeScope === 'whole_market'
                   ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-bold'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              {universeCounts ? `All ${universeCounts.total.toLocaleString()}` : 'All 15,000+'}
+              Whole US Market
             </button>
             <button
               type="button"
-              onClick={() => {
-                setUniverseScope('whole_market');
-                setIncludeAllSecurities(false);
-              }}
-              className={`px-2.5 py-1 rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                universeScope === 'whole_market' && !includeAllSecurities
-                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-bold'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              Equities Only
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setUniverseScope('benchmark');
-                setIncludeAllSecurities(false);
-              }}
+              onClick={() => setUniverseScope('benchmark')}
               className={`px-2.5 py-1 rounded-md transition-colors cursor-pointer whitespace-nowrap ${
                 universeScope === 'benchmark'
                   ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 font-bold'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              Core 75
+              Core 75 Quick Scan
             </button>
           </div>
           <div className="flex-1 flex items-center gap-2 bg-[#131722] border border-[#252d3f] rounded px-2.5 py-1.5">
@@ -746,7 +705,7 @@ export const FundamentalScreenerView: React.FC<FundamentalScreenerViewProps> = (
               type="text"
               value={customTickers}
               onChange={(e) => setCustomTickers(e.target.value)}
-              placeholder="Optional custom tickers (e.g. AAPL, MSFT, JPM) — blank scans entire US market"
+              placeholder="Optional custom tickers (e.g. AAPL, MSFT, JPM) — blank scans entire US stock market"
               className="w-full bg-transparent text-[11px] font-mono text-slate-100 focus:outline-none"
             />
           </div>
@@ -767,15 +726,7 @@ export const FundamentalScreenerView: React.FC<FundamentalScreenerViewProps> = (
                 className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[11px] font-mono font-bold inline-flex items-center gap-1.5 shadow-md shadow-emerald-500/10 cursor-pointer"
               >
                 <Play className="w-3 h-3" />
-                <span>
-                  {universeScope === 'whole_market' && !customTickers.trim()
-                    ? includeAllSecurities
-                      ? universeCounts
-                        ? `Scan All ${universeCounts.total.toLocaleString()}`
-                        : 'Scan All 15,000+ Stocks'
-                      : 'Scan US Equities'
-                    : 'Run Fundamental Screener'}
-                </span>
+                <span>{universeScope === 'whole_market' && !customTickers.trim() ? 'Scan Whole Stock Market' : 'Run Fundamental Screener'}</span>
               </button>
             )}
           </div>

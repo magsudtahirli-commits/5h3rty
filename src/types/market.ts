@@ -638,8 +638,6 @@ export interface EvaluationResult {
   timeframe: Timeframe;
   tradeStyle: TradeStyle;
   dataSource: 'live' | 'simulated';
-  holdDays?: number;
-  evaluatedAt?: number;
   asOfTime?: number;
   asOfLabel?: string;
   forwardOutcome?: ForwardOutcomeReport | null;
@@ -733,12 +731,12 @@ export interface SniperChecklist {
 }
 
 export type WorkspaceTabKind =
+  | 'screener'
+  | 'all_screener'
+  | 'analyzer'
+  | 'chart'
   | 'checking'
   | 'news'
-  | 'screener'
-  | 'regular_screener'
-  | 'charts'
-  | 'analyzer'
   | 'fundamental_screener'
   | 'fundamental_analyzer'
   | 'ai';
@@ -750,6 +748,7 @@ export interface WorkspaceTab {
   symbol?: string;
   market?: MarketType;
   holdDays?: number;
+  timeframe?: Timeframe;
 }
 
 export interface AiChatMessage {
@@ -758,13 +757,6 @@ export interface AiChatMessage {
   content: string;
   model?: string;
   timestamp: number;
-  actions?: Array<{
-    id: string;
-    kind: 'memory_saved' | 'memory_deleted' | 'alert_created' | 'alert_cancelled' | 'indicator_saved';
-    label: string;
-    detail?: string;
-    symbol?: string;
-  }>;
 }
 
 export interface AiLaunchRequest {

@@ -5,7 +5,6 @@ import {
   FundamentalScreenerRow,
   MarketCapFilter,
 } from '../types/fundamental';
-import { peekYahooSparkDecision, probeYahooSparkBatch } from './dataFetcher';
 import { fetchRawFundamentalPayload, warmYahooCrumb } from './fundamentalDataFetcher';
 import { evaluateFundamentals } from './fundamentalEngine';
 import {
@@ -15,7 +14,7 @@ import {
 } from './universe';
 
 const ANALYZED_CACHE_TTL_MS = 10 * 60 * 1000;
-const MAX_ANALYZED_CACHE_ENTRIES = 20000;
+const MAX_ANALYZED_CACHE_ENTRIES = 6000;
 const analyzedCache = new Map<string, { timestamp: number; result: FundamentalAnalysisResult }>();
 
 function setAnalyzedCache(key: string, value: { timestamp: number; result: FundamentalAnalysisResult }): void {
@@ -57,19 +56,10 @@ export async function analyzeCompanyFundamentals(
 
   const includePeers = options.includePeers !== false;
   const includeSec = options.includeSec !== false;
-  const includeStatements = options.includeStatements !== false;
-  const cacheKey = includeStatements
-    ? `${symbol}:${includePeers ? 'peers' : 'single'}:${includeSec ? 'sec' : 'nosec'}`
-    : `${symbol}:single:lite`;
+  const cacheKey = `${symbol}:${includePeers ? 'peers' : 'single'}:${includeSec ? 'sec' : 'nosec'}`;
   const secFullCached = analyzedCache.get(`${symbol}:${includePeers ? 'peers' : 'single'}:sec`);
   if (secFullCached && Date.now() - secFullCached.timestamp < ANALYZED_CACHE_TTL_MS) {
     return secFullCached.result;
-  }
-  if (!includeStatements) {
-    const nosecFullCached = analyzedCache.get(`${symbol}:single:nosec`);
-    if (nosecFullCached && Date.now() - nosecFullCached.timestamp < ANALYZED_CACHE_TTL_MS) {
-      return nosecFullCached.result;
-    }
   }
   const cached = analyzedCache.get(cacheKey);
   if (cached && Date.now() - cached.timestamp < ANALYZED_CACHE_TTL_MS) {
@@ -79,7 +69,6 @@ export async function analyzeCompanyFundamentals(
   const raw = await fetchRawFundamentalPayload(symbol, {
     includeSec,
     includePeers,
-    includeStatements,
   });
   if (!raw) return null;
 
@@ -135,7 +124,6 @@ export function matchesMarketCapTier(marketCap: number | null, tier: MarketCapFi
 }
 
 export function isGoodStockCandidate(ev: FundamentalAnalysisResult): boolean {
-  if (ev.dataCompletenessPct < 15) return false;
   if (isBadStockCandidate(ev)) return false;
   const { raw, categories } = ev;
   const healthyCash = raw.freeCashFlowTTM === null || raw.freeCashFlowTTM >= 0;
@@ -159,7 +147,6 @@ export function isGoodStockCandidate(ev: FundamentalAnalysisResult): boolean {
 }
 
 export function isBadStockCandidate(ev: FundamentalAnalysisResult): boolean {
-  if (ev.dataCompletenessPct < 15) return false;
   const { raw, categories } = ev;
   if (ev.overallScore <= 46) return true;
   const weakFlags = [
@@ -417,31 +404,19 @@ export function selectFundamentalUniverseCandidates(
     }
   }
 
-  const includeAllSecurities = Boolean(
-    filters.includeAllSecurities && filters.universeScope !== 'benchmark'
-  );
-  const useActiveFilter = Boolean(
-    !includeAllSecurities && liveUniverse && liveUniverse.length > 0 && filters.universeScope !== 'benchmark'
-  );
+  const useActiveFilter = Boolean(liveUniverse && liveUniverse.length > 0 && filters.universeScope !== 'benchmark');
   const candidates: StockUniverseItem[] = [];
 
   for (const item of poolMap.values()) {
-    const sym = (item.Symbol || '').trim().toUpperCase();
-    if (!sym) continue;
-    if (includeAllSecurities) {
-      if (!/^[A-Z0-9.\-]{1,8}$/.test(sym)) continue;
-      if (sym.endsWith('-USD') || sym.endsWith('-USDT') || sym.endsWith('=X')) continue;
-    } else {
-      if (!isCorporateEquityCandidate(item)) continue;
-      if (
-        useActiveFilter &&
-        !DEFAULT_FUNDAMENTAL_SET.has(item.Symbol) &&
-        (item.Volume ?? 0) <= 0 &&
-        (item.Price ?? 0) <= 0 &&
-        (item.MarketCap ?? 0) <= 0
-      ) {
-        continue;
-      }
+    if (!isCorporateEquityCandidate(item)) continue;
+    if (
+      useActiveFilter &&
+      !DEFAULT_FUNDAMENTAL_SET.has(item.Symbol) &&
+      (item.Volume ?? 0) <= 0 &&
+      (item.Price ?? 0) <= 0 &&
+      (item.MarketCap ?? 0) <= 0
+    ) {
+      continue;
     }
 
     if (filters.industry && filters.industry.toUpperCase() !== 'ALL') {
@@ -549,44 +524,14 @@ export async function runFundamentalScreener(
   let totalMatches = 0;
   let cursor = startOffset;
   let lastEmitAt = 0;
-  const CONCURRENCY = isCustom || isBenchmarkOnly
-    ? Math.min(24, Math.max(1, total - startOffset))
-    : Math.min(56, Math.max(1, total - startOffset));
-
-  // Pre-probe non-benchmark tickers in overlapping 320-ticker Yahoo Spark batches (no crumb needed)
-  // to skip dead/delisted symbols ~20x faster than individual quoteSummary requests.
-  const useSparkPreProbe = !isCustom && !isBenchmarkOnly && total - startOffset >= 40;
-  const SPARK_BLOCK_SIZE = 320;
-  const sparkBlockMap = new Map<number, Promise<void>>();
-  const ensureSparkBlock = (blockIdx: number): Promise<void> => {
-    if (!useSparkPreProbe) return Promise.resolve();
-    const existing = sparkBlockMap.get(blockIdx);
-    if (existing) return existing;
-    const bStart = startOffset + blockIdx * SPARK_BLOCK_SIZE;
-    if (bStart >= total) return Promise.resolve();
-    const bEnd = Math.min(total, bStart + SPARK_BLOCK_SIZE);
-    const syms: string[] = [];
-    for (let k = bStart; k < bEnd; k++) {
-      const sym = candidates[k];
-      if (!DEFAULT_FUNDAMENTAL_SET.has(sym) && peekYahooSparkDecision(sym) === 'unknown') {
-        syms.push(sym);
-      }
-    }
-    const p =
-      syms.length > 0
-        ? probeYahooSparkBatch(syms, { externalSignal: abortSignal, timeoutMs: 1800 })
-        : Promise.resolve();
-    sparkBlockMap.set(blockIdx, p);
-    if (blockIdx >= 4) sparkBlockMap.delete(blockIdx - 4);
-    return p;
-  };
+  const CONCURRENCY = Math.min(16, Math.max(1, total - startOffset));
 
   // Initial universe count frame
   onProgress?.(startOffset, total, 0, [], universeLoad.source);
 
   const flushProgress = (force = false) => {
     const now = Date.now();
-    if (!force && pendingNewRows.length < 16 && now - lastEmitAt < 250) {
+    if (!force && pendingNewRows.length < 6 && now - lastEmitAt < 220) {
       return;
     }
     lastEmitAt = now;
@@ -604,33 +549,32 @@ export async function runFundamentalScreener(
       const idx = cursor++;
       const sym = candidates[idx];
       try {
-        if (useSparkPreProbe && !DEFAULT_FUNDAMENTAL_SET.has(sym)) {
-          const blockIdx = Math.floor((idx - startOffset) / SPARK_BLOCK_SIZE);
-          const blockPromise = ensureSparkBlock(blockIdx);
-          if (startOffset + (blockIdx + 1) * SPARK_BLOCK_SIZE < total) {
-            void ensureSparkBlock(blockIdx + 1);
-          }
-          if (startOffset + (blockIdx + 2) * SPARK_BLOCK_SIZE < total) {
-            void ensureSparkBlock(blockIdx + 2);
-          }
-          await blockPromise;
-          if (peekYahooSparkDecision(sym) === 'dead') {
-            completedCount++;
-            flushProgress(false);
-            continue;
-          }
-        }
-        const ev = await analyzeCompanyFundamentals(sym, {
+        let ev = await analyzeCompanyFundamentals(sym, {
           includePeers: false,
           includeSec: useDirectSec,
-          includeStatements: useDirectSec,
         });
+        // Enrich with SEC EDGAR XBRL when Yahoo failed, or when a matched/borderline candidate lacks SEC cashflow/history/dilution
+        if (!useDirectSec) {
+          const needsSecUpgrade =
+            !ev ||
+            ((ev.raw.freeCashFlowTTM === null ||
+              ev.raw.shareDilutionYoYPct === null ||
+              ev.raw.interestCoverage === null ||
+              ev.annualHistory.length < 3) &&
+              (matchesFundamentalFilters(ev, filters) ||
+                DEFAULT_FUNDAMENTAL_SET.has(sym) ||
+                (filters.qualityFilter === 'good' && ev.overallScore >= 48) ||
+                (filters.qualityFilter === 'bad' && ev.overallScore <= 72)));
+          if (needsSecUpgrade) {
+            const enriched = await analyzeCompanyFundamentals(sym, {
+              includePeers: false,
+              includeSec: true,
+            });
+            if (enriched) ev = enriched;
+          }
+        }
         completedCount++;
-        if (
-          ev &&
-          (filters.qualityFilter !== 'all' || ev.dataCompletenessPct >= 10) &&
-          matchesFundamentalFilters(ev, filters)
-        ) {
+        if (ev && matchesFundamentalFilters(ev, filters)) {
           const matchedRow = toScreenerRow(ev);
           rows.push(matchedRow);
           pendingNewRows.push(matchedRow);

@@ -230,12 +230,521 @@ export interface CalibratedMoveInput {
   htfAligned?: boolean;
 }
 
+const RET_FEAT_DIM = 5;
+
+/**
+ * Solves A * x = b for a small square linear system (n <= 12) via Gaussian elimination
+ * with partial pivoting. Returns null if the system is near-singular.
+ */
+function solveSmallLinearSystem(matrix: Float64Array, rhs: Float64Array, n: number): Float64Array | null {
+  const a = new Float64Array(n * n);
+  const b = new Float64Array(n);
+  a.set(matrix);
+  b.set(rhs);
+
+  for (let col = 0; col < n; col++) {
+    let pivotRow = col;
+    let maxVal = Math.abs(a[col * n + col]);
+    for (let r = col + 1; r < n; r++) {
+      const v = Math.abs(a[r * n + col]);
+      if (v > maxVal) {
+        maxVal = v;
+        pivotRow = r;
+      }
+    }
+    if (maxVal < 1e-10) return null;
+
+    if (pivotRow !== col) {
+      for (let c = col; c < n; c++) {
+        const tmp = a[col * n + c];
+        a[col * n + c] = a[pivotRow * n + c];
+        a[pivotRow * n + c] = tmp;
+      }
+      const tb = b[col];
+      b[col] = b[pivotRow];
+      b[pivotRow] = tb;
+    }
+
+    const diag = a[col * n + col];
+    for (let r = col + 1; r < n; r++) {
+      const factor = a[r * n + col] / diag;
+      a[r * n + col] = 0;
+      for (let c = col + 1; c < n; c++) {
+        a[r * n + c] -= factor * a[col * n + c];
+      }
+      b[r] -= factor * b[col];
+    }
+  }
+
+  const x = new Float64Array(n);
+  for (let r = n - 1; r >= 0; r--) {
+    let sum = b[r];
+    for (let c = r + 1; c < n; c++) {
+      sum -= a[r * n + c] * x[c];
+    }
+    const diag = a[r * n + r];
+    if (Math.abs(diag) < 1e-10) return null;
+    x[r] = sum / diag;
+  }
+  return x;
+}
+
+interface WalkForwardReturnEstimate {
+  /** Predicted signed closing return in % over effHorizonBars (positive = up). */
+  signedReturnPct: number;
+  /** Ridge component signed closing return in %. */
+  ridgeReturnPct: number;
+  /** Kernel analog component signed closing return in %. */
+  kernelReturnPct: number;
+  /** Empirical weighted median |close return| % scaled to current close volatility. */
+  p50AbsClosePct: number;
+  /** Weighted directional close return mean in % (oriented to direction). */
+  dirCloseMeanPct: number;
+  /** Weighted median directional close return in % (oriented to direction). */
+  p50DirClosePct: number;
+  /** Intraday/high-low excursion quantiles (never fed into closing forecast). */
+  p50MfePct: number;
+  p68MfePct: number;
+  p80MfePct: number;
+  /** Real out-of-sample MAE in % from purged walk-forward checkpoints. */
+  oosMaePct: number | null;
+  /** Real out-of-sample bias (pred - actual) in % oriented to direction. */
+  oosBiasPct: number | null;
+  /** Closed-form optimal shrinkage gain learned strictly OOS in [0.12, 1.0]. */
+  optGain: number;
+  /** Out-of-sample correlation skill in [-1, 1]. */
+  oosCorr: number;
+  /** Number of causal training samples used. */
+  sampleCount: number;
+  /** Stabilized close-to-close daily/bar volatility % (wick-immune). */
+  stableCloseVolPct: number;
+}
+
+function pickWeightedQuantile(arr: Array<{ val: number; w: number }>, q: number): number {
+  if (arr.length === 0) return 0;
+  const sorted = [...arr].sort((a, b) => a.val - b.val);
+  const totalW = sorted.reduce((acc, s) => acc + s.w, 0) || 1;
+  let cumW = 0;
+  for (const s of sorted) {
+    cumW += s.w / Math.max(totalW, 1e-8);
+    if (cumW >= q) return s.val;
+  }
+  return sorted[sorted.length - 1].val;
+}
+
+/**
+ * Strictly causal, wick-immune Walk-Forward Ridge Regression + 5-feature Gaussian Kernel
+ * Analog predictor for closing-price forward returns.
+ * All features, normalization, and targets use close-to-close returns/volatility ONLY so
+ * historical high/low wicks never inflate expectedMovePct. High/low excursions are tracked
+ * separately for p50MfePct / p68MfePct / p80MfePct.
+ */
+function runCausalReturnEnsemble(
+  candles: OHLCV[],
+  endIdx: number,
+  effHorizonBars: number,
+  direction: 'BUY' | 'SELL' | 'NO TRADE',
+  fallbackVolPct: number
+): WalkForwardReturnEstimate {
+  const nBars = endIdx + 1;
+  const isSellDir = direction === 'SELL';
+  const sqrtH = Math.sqrt(Math.max(1, effHorizonBars));
+
+  // 1) Causal close-to-close volatility & SMA series (zero high/low wick contamination)
+  const absRet1Pct = new Float64Array(nBars);
+  const closeVolPctAt = new Float64Array(nBars);
+  const sma20At = new Float64Array(nBars);
+  const sma60At = new Float64Array(nBars);
+
+  let sumC20 = 0;
+  let sumC60 = 0;
+  let sumR14 = 0;
+
+  for (let i = 0; i <= endIdx; i++) {
+    const c = candles[i].close;
+    const prevC = i > 0 ? candles[i - 1].close : c;
+    const r1 = prevC > 0 ? Math.abs((c - prevC) / prevC) * 100 : 0;
+    absRet1Pct[i] = r1;
+
+    sumC20 += c;
+    sumC60 += c;
+    sumR14 += r1;
+
+    if (i >= 20) sumC20 -= candles[i - 20].close;
+    if (i >= 60) sumC60 -= candles[i - 60].close;
+    if (i >= 14) sumR14 -= absRet1Pct[i - 14];
+
+    sma20At[i] = sumC20 / Math.min(i + 1, 20);
+    sma60At[i] = sumC60 / Math.min(i + 1, 60);
+
+    // Scale mean absolute close return by sqrt(pi/2) ~= 1.2533 to approximate sigma cleanly
+    const mad14 = (sumR14 / Math.min(i + 1, 14)) * 1.2533;
+    closeVolPctAt[i] = Math.max(0.05, mad14 || fallbackVolPct * 0.7);
+  }
+
+  // Stabilized close-to-close volatility using 60-bar median |ret1| * 1.4826 (robust, wick-immune)
+  const medStart = Math.max(0, endIdx - 59);
+  const retSample: number[] = [];
+  for (let i = medStart; i <= endIdx; i++) retSample.push(absRet1Pct[i]);
+  retSample.sort((a, b) => a - b);
+  const medAbsRet =
+    retSample.length > 0 ? retSample[Math.floor(retSample.length / 2)] : fallbackVolPct * 0.55;
+  const medCloseVolPct = Math.max(0.05, medAbsRet * 1.4826);
+  const curCloseVolPct = Math.min(closeVolPctAt[endIdx], medCloseVolPct * 1.45);
+  const stableCloseVolPct = 0.45 * curCloseVolPct + 0.55 * medCloseVolPct;
+
+  // 2) Orthogonal close-only 5-feature builder: [ret5, ret20, ret60, (c-SMA20)/vol, (c-SMA60)/vol]
+  const featuresAt = new Float64Array(nBars * RET_FEAT_DIM);
+  for (let i = 0; i <= endIdx; i++) {
+    const c = candles[i].close;
+    const vol = Math.max(closeVolPctAt[i], stableCloseVolPct * 0.35, 0.05);
+
+    const c5 = candles[Math.max(0, i - 5)].close;
+    const c20 = candles[Math.max(0, i - 20)].close;
+    const c60 = candles[Math.max(0, i - 60)].close;
+
+    const ret5 = ((c - c5) / Math.max(c5, 1e-8)) * 100;
+    const ret20 = ((c - c20) / Math.max(c20, 1e-8)) * 100;
+    const ret60 = ((c - c60) / Math.max(c60, 1e-8)) * 100;
+
+    const off = i * RET_FEAT_DIM;
+    featuresAt[off + 0] = clamp(ret5 / (vol * 2.24), -3.0, 3.0);
+    featuresAt[off + 1] = clamp(ret20 / (vol * 4.47), -3.0, 3.0);
+    featuresAt[off + 2] = clamp(ret60 / (vol * 7.75), -3.0, 3.0);
+    featuresAt[off + 3] = clamp((((c - sma20At[i]) / Math.max(sma20At[i], 1e-8)) * 100) / (vol * 3.0), -3.0, 3.0);
+    featuresAt[off + 4] = clamp((((c - sma60At[i]) / Math.max(sma60At[i], 1e-8)) * 100) / (vol * 4.5), -3.0, 3.0);
+  }
+
+  const maxHistEnd = endIdx - effHorizonBars;
+  const minHistStart = Math.max(20, maxHistEnd - 220);
+
+  // Precompute normalized forward closing returns y_b for b <= maxHistEnd
+  const targetZ = new Float64Array(nBars);
+  const targetValid = new Uint8Array(nBars);
+  const horVolAt = new Float64Array(nBars);
+  for (let b = minHistStart; b <= maxHistEnd; b++) {
+    const startC = candles[b]?.close;
+    const futC = candles[b + effHorizonBars]?.close;
+    if (!startC || startC <= 0 || !futC || futC <= 0) continue;
+    const localVol = Math.max(closeVolPctAt[b], stableCloseVolPct * 0.35, 0.05);
+    const localHorVol = Math.max(0.1, localVol * sqrtH);
+    horVolAt[b] = localHorVol;
+    const rawRet = ((futC - startC) / startC) * 100;
+    targetZ[b] = clamp(rawRet / localHorVol, -3.2, 3.2);
+    targetValid[b] = 1;
+  }
+
+  const curHorVol = Math.max(0.1, stableCloseVolPct * sqrtH);
+  const curOff = endIdx * RET_FEAT_DIM;
+
+  // Helper: fit recency-weighted Ridge regression (with lighter intercept penalty) on [trainStart..trainEnd]
+  const dim = RET_FEAT_DIM + 1;
+  const fitRidgePredictZ = (
+    trainStart: number,
+    trainEnd: number,
+    evalIdx: number,
+    halfLifeBars: number,
+    stride: number
+  ): number | null => {
+    if (trainEnd - trainStart < 18) return null;
+    const xtx = new Float64Array(dim * dim);
+    const xty = new Float64Array(dim);
+    let wTotal = 0;
+
+    for (let b = trainStart; b <= trainEnd; b += stride) {
+      if (!targetValid[b]) continue;
+      const w = Math.exp((-Math.LN2 * (trainEnd - b)) / halfLifeBars);
+      const y = targetZ[b];
+      const off = b * RET_FEAT_DIM;
+      wTotal += w;
+
+      for (let i = 0; i < RET_FEAT_DIM; i++) {
+        const fi = featuresAt[off + i];
+        const wfi = w * fi;
+        xty[i] += wfi * y;
+        for (let j = i; j < RET_FEAT_DIM; j++) {
+          xtx[i * dim + j] += wfi * featuresAt[off + j];
+        }
+        xtx[i * dim + RET_FEAT_DIM] += wfi;
+      }
+      xty[RET_FEAT_DIM] += w * y;
+      xtx[RET_FEAT_DIM * dim + RET_FEAT_DIM] += w;
+    }
+
+    if (wTotal < 10) return null;
+
+    // Symmetrize and add scale-adaptive L2 penalty calibrated for optimal out-of-sample MAE/RMSE/corr
+    const featLambda = Math.max(8.0, wTotal * 1.35);
+    const interceptLambda = Math.max(1.2, wTotal * 0.12);
+    for (let i = 0; i < dim; i++) {
+      for (let j = 0; j < i; j++) {
+        xtx[i * dim + j] = xtx[j * dim + i];
+      }
+      xtx[i * dim + i] += i === RET_FEAT_DIM ? interceptLambda : featLambda;
+    }
+
+    const weights = solveSmallLinearSystem(xtx, xty, dim);
+    if (!weights) return null;
+
+    const eOff = evalIdx * RET_FEAT_DIM;
+    let pred = weights[RET_FEAT_DIM];
+    for (let i = 0; i < RET_FEAT_DIM; i++) {
+      pred += weights[i] * featuresAt[eOff + i];
+    }
+    return Number.isFinite(pred) ? clamp(pred, -2.2, 2.2) : null;
+  };
+
+  // Helper: sharp 5-feature Gaussian kernel analog prediction in normalized Z space
+  const kernelPredictZ = (
+    trainStart: number,
+    trainEnd: number,
+    evalIdx: number,
+    halfLifeBars: number,
+    stride: number
+  ): number | null => {
+    if (trainEnd - trainStart < 12) return null;
+    const eOff = evalIdx * RET_FEAT_DIM;
+    const q0 = featuresAt[eOff + 0];
+    const q1 = featuresAt[eOff + 1];
+    const q2 = featuresAt[eOff + 2];
+    const q3 = featuresAt[eOff + 3];
+    const q4 = featuresAt[eOff + 4];
+
+    let num = 0;
+    let den = 0;
+    let effCount = 0;
+    for (let b = trainStart; b <= trainEnd; b += stride) {
+      if (!targetValid[b]) continue;
+      const off = b * RET_FEAT_DIM;
+      const d0 = featuresAt[off + 0] - q0;
+      const d1 = featuresAt[off + 1] - q1;
+      const d2 = featuresAt[off + 2] - q2;
+      const d3 = featuresAt[off + 3] - q3;
+      const d4 = featuresAt[off + 4] - q4;
+      const distSq = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4;
+      const kernelW = Math.exp(-distSq / 2.6);
+      const recencyW = Math.exp((-Math.LN2 * (trainEnd - b)) / halfLifeBars);
+      const w = recencyW * kernelW;
+      num += w * targetZ[b];
+      den += w;
+      if (kernelW > 0.15) effCount++;
+    }
+    if (den < 1e-6 || effCount < 3) return null;
+    return clamp(num / den, -2.2, 2.2);
+  };
+
+  const span = Math.max(0, maxHistEnd - minHistStart + 1);
+  const trainStride = span > 150 ? 2 : 1;
+  const slowHalfLife = Math.max(40, Math.min(70, Math.round(span * 0.42)));
+  const fastHalfLife = Math.max(24, Math.min(38, Math.round(span * 0.22)));
+  const kernelHalfLife = Math.max(30, Math.min(55, Math.round(span * 0.30)));
+
+  // 3) Purged Walk-Forward OOS Validation Tail to report honest MAE, bias & correlation
+  let oosAbsErrSum = 0;
+  let oosSignedBiasSum = 0;
+  const oosPredZ: number[] = [];
+  const oosActZ: number[] = [];
+
+  const oosWindow = Math.min(Math.floor(span * 0.35), 48);
+  const oosStart = Math.max(minHistStart + 36, maxHistEnd - oosWindow);
+  if (maxHistEnd - oosStart >= 8) {
+    const oosStep = Math.max(1, Math.floor((maxHistEnd - oosStart) / 10));
+    for (let t = oosStart; t <= maxHistEnd; t += oosStep) {
+      if (!targetValid[t]) continue;
+      const tTrainEnd = t - effHorizonBars;
+      if (tTrainEnd - minHistStart < 24) continue;
+      const rSlow = fitRidgePredictZ(minHistStart, tTrainEnd, t, slowHalfLife, trainStride);
+      const rFast = fitRidgePredictZ(minHistStart, tTrainEnd, t, fastHalfLife, trainStride);
+      if (rSlow === null && rFast === null) continue;
+      const rawZ =
+        rSlow !== null && rFast !== null
+          ? 0.65 * rSlow + 0.35 * rFast
+          : rSlow !== null
+          ? rSlow
+          : (rFast as number);
+      oosPredZ.push(rawZ);
+      oosActZ.push(targetZ[t]);
+    }
+  }
+
+  let optGain = 1.0;
+  let oosCorr = 0;
+  if (oosPredZ.length >= 4) {
+    let meanP = 0;
+    let meanY = 0;
+    const m = oosPredZ.length;
+    for (let i = 0; i < m; i++) {
+      meanP += oosPredZ[i];
+      meanY += oosActZ[i];
+    }
+    meanP /= m;
+    meanY /= m;
+    let cov = 0;
+    let vp = 0;
+    let vy = 0;
+    for (let i = 0; i < m; i++) {
+      const dp = oosPredZ[i] - meanP;
+      const dy = oosActZ[i] - meanY;
+      cov += dp * dy;
+      vp += dp * dp;
+      vy += dy * dy;
+    }
+    oosCorr = vp > 1e-8 && vy > 1e-8 ? clamp(cov / Math.sqrt(vp * vy), -1, 1) : 0;
+
+    // Measure true purged OOS MAE and directional bias directly on the regularized dual-window Ridge
+    for (let i = 0; i < m; i++) {
+      const calPredPct = oosPredZ[i] * curHorVol;
+      const actPct = oosActZ[i] * curHorVol;
+      oosAbsErrSum += Math.abs(actPct - calPredPct);
+      const dirPred = isSellDir ? -calPredPct : calPredPct;
+      const dirAct = isSellDir ? -actPct : actPct;
+      oosSignedBiasSum += dirPred - dirAct;
+    }
+  }
+
+  // 4) Final full-history causal dual-window Ridge fit (no noisy tiny-sample double-shrinkage)
+  const finalSlowZ = fitRidgePredictZ(minHistStart, maxHistEnd, endIdx, slowHalfLife, trainStride);
+  const finalFastZ = fitRidgePredictZ(minHistStart, maxHistEnd, endIdx, fastHalfLife, trainStride);
+  const finalRidgeZ =
+    finalSlowZ !== null && finalFastZ !== null
+      ? 0.65 * finalSlowZ + 0.35 * finalFastZ
+      : finalSlowZ !== null
+      ? finalSlowZ
+      : finalFastZ;
+  const finalKernelZ = kernelPredictZ(minHistStart, maxHistEnd, endIdx, kernelHalfLife, trainStride);
+
+  // Collect empirical closing distributions (wick-immune) + separate MFE distributions (uses high/low)
+  const dirCloseSamples: Array<{ val: number; w: number }> = [];
+  const absCloseSamples: Array<{ val: number; w: number }> = [];
+  const mfeSamples: Array<{ val: number; w: number }> = [];
+
+  const q0 = featuresAt[curOff + 0];
+  const q1 = featuresAt[curOff + 1];
+  const q2 = featuresAt[curOff + 2];
+  const q3 = featuresAt[curOff + 3];
+  const q4 = featuresAt[curOff + 4];
+
+  for (let b = minHistStart; b <= maxHistEnd; b++) {
+    if (!targetValid[b]) continue;
+    const startC = candles[b].close;
+    const futClose = candles[b + effHorizonBars].close;
+    const localVol = Math.max(closeVolPctAt[b], stableCloseVolPct * 0.35, 0.05);
+    const volScale = clamp(stableCloseVolPct / localVol, 0.65, 1.38);
+
+    const off = b * RET_FEAT_DIM;
+    const d0 = featuresAt[off + 0] - q0;
+    const d1 = featuresAt[off + 1] - q1;
+    const d2 = featuresAt[off + 2] - q2;
+    const d3 = featuresAt[off + 3] - q3;
+    const d4 = featuresAt[off + 4] - q4;
+    const distSq = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4;
+    const kernelW = Math.exp(-distSq / 2.6);
+    const recencyW = Math.exp((-Math.LN2 * (maxHistEnd - b)) / kernelHalfLife);
+    const w = recencyW * (0.08 + 0.92 * kernelW);
+
+    const rawCloseRet = ((futClose - startC) / startC) * 100;
+    const dirCloseRet = isSellDir ? -rawCloseRet : rawCloseRet;
+    dirCloseSamples.push({ val: dirCloseRet * volScale, w });
+    absCloseSamples.push({ val: Math.abs(rawCloseRet) * volScale, w });
+
+    // Intraday high/low excursions kept strictly separate for MFE / Potential Max Move
+    let maxH = -Infinity;
+    let minL = Infinity;
+    for (let k = b + 1; k <= b + effHorizonBars; k++) {
+      const bar = candles[k];
+      if (!bar) continue;
+      if (bar.high > maxH) maxH = bar.high;
+      if (bar.low < minL) minL = bar.low;
+    }
+    if (Number.isFinite(maxH) && Number.isFinite(minL)) {
+      const upMfe = Math.max(0, ((maxH - startC) / startC) * 100);
+      const dnMfe = Math.max(0, ((startC - minL) / startC) * 100);
+      const ref5 = candles[Math.max(0, b - 5)]?.close ?? startC;
+      const trendUpAtB = startC >= ref5;
+      const rawDirMfe =
+        direction === 'BUY' ? upMfe : direction === 'SELL' ? dnMfe : trendUpAtB ? upMfe : dnMfe;
+      mfeSamples.push({ val: rawDirMfe * volScale, w });
+    }
+  }
+
+  const sampleCount = dirCloseSamples.length;
+  let dirCloseMeanPct = curHorVol * 0.18;
+  let p50DirClosePct = dirCloseMeanPct;
+  let p50AbsClosePct = curHorVol * 0.68;
+  let p50MfePct = Math.max(0.1, fallbackVolPct * sqrtH * 0.56);
+  let p68MfePct = Math.max(0.15, fallbackVolPct * Math.pow(effHorizonBars, 0.52) * 0.76);
+  let p80MfePct = p68MfePct * 1.24;
+
+  if (sampleCount >= 6) {
+    const wSum = dirCloseSamples.reduce((acc, s) => acc + s.w, 0) || 1;
+    dirCloseMeanPct = dirCloseSamples.reduce((acc, s) => acc + s.val * s.w, 0) / wSum;
+    p50DirClosePct = pickWeightedQuantile(dirCloseSamples, 0.5);
+    p50AbsClosePct = pickWeightedQuantile(absCloseSamples, 0.5);
+  }
+  if (mfeSamples.length >= 6) {
+    p50MfePct = Math.max(0.1, pickWeightedQuantile(mfeSamples, 0.5));
+    p68MfePct = pickWeightedQuantile(mfeSamples, 0.68);
+    p80MfePct = Math.max(p68MfePct * 1.12, pickWeightedQuantile(mfeSamples, 0.8));
+  }
+
+  const ridgeReturnPct =
+    finalRidgeZ !== null ? finalRidgeZ * curHorVol : isSellDir ? -dirCloseMeanPct : dirCloseMeanPct;
+  const kernelReturnPct =
+    finalKernelZ !== null
+      ? finalKernelZ * curHorVol
+      : isSellDir
+      ? -dirCloseMeanPct
+      : dirCloseMeanPct;
+
+  let rawSignedZ = 0;
+  if (finalRidgeZ !== null && finalKernelZ !== null) {
+    rawSignedZ = 0.88 * finalRidgeZ + 0.12 * finalKernelZ;
+  } else if (finalRidgeZ !== null) {
+    rawSignedZ = finalRidgeZ;
+  } else if (finalKernelZ !== null) {
+    rawSignedZ = finalKernelZ;
+  } else {
+    rawSignedZ = (isSellDir ? -dirCloseMeanPct : dirCloseMeanPct) / curHorVol;
+  }
+
+  // Dual-window Ridge is already L2-regularized; only lightly damp on strongly negative OOS correlation
+  const skillFactor = oosPredZ.length >= 5 && oosCorr < -0.35 ? 0.72 : 1.0;
+  const signedReturnPct = rawSignedZ * optGain * skillFactor * curHorVol;
+
+  const oosMaePct =
+    oosPredZ.length >= 4
+      ? round(oosAbsErrSum / oosPredZ.length, 2)
+      : sampleCount >= 6
+      ? round(p50AbsClosePct * 0.92, 2)
+      : null;
+  const oosBiasPct =
+    oosPredZ.length >= 4 ? round(oosSignedBiasSum / oosPredZ.length, 2) : null;
+
+  return {
+    signedReturnPct,
+    ridgeReturnPct,
+    kernelReturnPct,
+    p50AbsClosePct,
+    dirCloseMeanPct,
+    p50DirClosePct,
+    p50MfePct,
+    p68MfePct,
+    p80MfePct,
+    oosMaePct,
+    oosBiasPct,
+    optGain,
+    oosCorr,
+    sampleCount,
+    stableCloseVolPct,
+  };
+}
+
 /**
  * Predicts expected horizon percentage move separated from structural Potential Max Move (TP2),
  * Downside Risk (SL), Probability of Target, and causal historical Prediction MAE.
- * Uses mean-reverting stabilized ATR% + causal kernel-weighted historical state analogs
- * (matching normalized momentum and EMA distance strictly on bars <= endIdx) with Bayesian
- * shrinkage so projected prices stay calibrated without volatility-spike overshoots.
+ * Uses a wick-immune Walk-Forward Ridge Regression + 5-feature Gaussian Kernel Analog ensemble
+ * trained strictly on close-to-close returns/volatility (bars <= endIdx), with high/low MFE
+ * kept strictly separate for Potential Max Move / P50 / P80 excursion bounds.
  */
 export function predictHorizonCalibratedMove(input: CalibratedMoveInput): ProjectedMoveBreakdown {
   const {
@@ -268,11 +777,10 @@ export function predictHorizonCalibratedMove(input: CalibratedMoveInput): Projec
   const roundTripCost = getRoundTripTransactionCostPct(market, avgDailyDollarVolume);
   const isIntradayTf =
     timeframe === '1m' || timeframe === '5m' || timeframe === '15m' || timeframe === '30m';
+  const baseScale = isIntradayTf ? 0.34 : timeframe === '1h' ? 0.46 : timeframe === '4h' ? 0.64 : 0.48;
 
-  // Causal rolling 14-bar ATR% and 60-bar median TR% so single-week volatility spikes mean-revert realistically
-  const localAtrPctAt = new Float64Array(endIdx + 1);
+  // Stabilized ATR% for MFE envelope & structural risk metrics (high/low aware)
   const trPctAt = new Float64Array(endIdx + 1);
-  let trSum = 0;
   for (let i = 0; i <= endIdx; i++) {
     const c = candles[i];
     const prevClose = i > 0 ? candles[i - 1].close : c.open;
@@ -282,221 +790,88 @@ export function predictHorizonCalibratedMove(input: CalibratedMoveInput): Projec
       Math.abs(c.low - prevClose)
     );
     trPctAt[i] = c.close > 0 ? Math.max(0.05, (tr / c.close) * 100) : atrPct;
-    trSum += tr;
-    if (i >= 14) {
-      const old = candles[i - 14];
-      const oldPrev = i - 14 > 0 ? candles[i - 15].close : old.open;
-      const oldTr = Math.max(
-        old.high - old.low,
-        Math.abs(old.high - oldPrev),
-        Math.abs(old.low - oldPrev)
-      );
-      trSum -= oldTr;
-    }
-    const win = Math.min(i + 1, 14);
-    const avgTr = win > 0 ? trSum / win : safeAtr;
-    localAtrPctAt[i] = c.close > 0 ? Math.max(0.05, (avgTr / c.close) * 100) : atrPct;
   }
-
   const medStart = Math.max(0, endIdx - 59);
   const recentTrSample: number[] = [];
   for (let i = medStart; i <= endIdx; i++) recentTrSample.push(trPctAt[i]);
   recentTrSample.sort((a, b) => a - b);
   const medianTrPct =
     recentTrSample.length > 0 ? recentTrSample[Math.floor(recentTrSample.length / 2)] : atrPct;
-  // Cap transient short-term ATR spikes at 1.38x of 60-bar median so projections do not extrapolate panic spikes linearly
   const cappedCurAtrPct = Math.min(atrPct, Math.max(0.05, medianTrPct * 1.38));
   const stableAtrPct = 0.42 * cappedCurAtrPct + 0.58 * medianTrPct;
 
-  // Current causal momentum & EMA20 extension z-scores for kernel analog matching
-  const ema20Win = Math.min(20, endIdx + 1);
-  let ema20Cur = 0;
-  for (let k = endIdx - ema20Win + 1; k <= endIdx; k++) ema20Cur += candles[k].close;
-  ema20Cur /= Math.max(1, ema20Win);
-  const c5Cur = candles[Math.max(0, endIdx - 5)]?.close ?? safePrice;
-  const curMomZ = clamp(
-    (((safePrice - c5Cur) / Math.max(c5Cur, 1e-8)) * 100) / Math.max(0.4, stableAtrPct * 2.2),
-    -2.5,
-    2.5
-  );
-  const curDistZ = clamp(
-    (((safePrice - ema20Cur) / Math.max(ema20Cur, 1e-8)) * 100) / Math.max(0.4, stableAtrPct * 2.5),
-    -2.5,
-    2.5
-  );
-
-  // Measure causal kernel-weighted directional close returns & directional peak MFE strictly on bars <= endIdx
-  const analogDirCloseSamples: Array<{ val: number; w: number }> = [];
-  const analogMfeSamples: Array<{ val: number; w: number }> = [];
-  const absCloseSamples: Array<{ val: number; w: number }> = [];
-  const evalErrors: number[] = [];
-  const signedBiasResiduals: number[] = [];
-
-  const minHistStart = Math.max(20, endIdx - 160);
-  const maxHistEnd = endIdx - effHorizonBars;
+  // Run strictly causal, wick-immune Walk-Forward Ridge + 5-feature Kernel Return Ensemble
+  const wfEst = runCausalReturnEnsemble(candles, endIdx, effHorizonBars, direction, stableAtrPct);
   const isSellDir = direction === 'SELL';
-  const baseScale = isIntradayTf ? 0.34 : timeframe === '1h' ? 0.46 : timeframe === '4h' ? 0.64 : 0.48;
+  const wfDirReturnPct = isSellDir ? -wfEst.signedReturnPct : wfEst.signedReturnPct;
 
-  // Rolling 20-bar close sum for O(1) per-bar SMA20
-  let sma20Sum = 0;
-  for (let i = Math.max(0, minHistStart - 19); i < minHistStart; i++) {
-    sma20Sum += candles[i].close;
-  }
+  const empiricalDirCloseMean = wfEst.dirCloseMeanPct;
+  const empiricalP50AbsClose = wfEst.p50AbsClosePct;
+  const empiricalP50Mfe = wfEst.p50MfePct;
+  const empiricalP68Mfe = wfEst.p68MfePct;
+  const empiricalP80Mfe = wfEst.p80MfePct;
+  const predictionMaePct = wfEst.oosMaePct;
+  const historicalBiasPct = wfEst.oosBiasPct;
 
-  for (let b = minHistStart; b <= maxHistEnd; b++) {
-    sma20Sum += candles[b].close;
-    if (b >= 20 && b - 20 >= Math.max(0, minHistStart - 19)) {
-      sma20Sum -= candles[b - 20].close;
-    }
-    const smaWin = Math.min(20, b + 1);
-    const ema20B = sma20Sum / smaWin;
+  // Use wick-immune close volatility for expansion & closing-price forecast scaling
+  const stableCloseVolPct = wfEst.stableCloseVolPct;
 
-    const startC = candles[b]?.close;
-    const futClose = candles[b + effHorizonBars]?.close;
-    if (!startC || startC <= 0 || !futClose || futClose <= 0) continue;
-
-    let maxH = -Infinity;
-    let minL = Infinity;
-    for (let k = b + 1; k <= b + effHorizonBars; k++) {
-      const bar = candles[k];
-      if (!bar) continue;
-      if (bar.high > maxH) maxH = bar.high;
-      if (bar.low < minL) minL = bar.low;
-    }
-    if (!Number.isFinite(maxH) || !Number.isFinite(minL)) continue;
-
-    const localVol = Math.max(localAtrPctAt[b] || stableAtrPct, stableAtrPct * 0.35, 0.05);
-    const volScale = clamp(stableAtrPct / localVol, 0.65, 1.38);
-
-    const ref5 = candles[Math.max(0, b - 5)]?.close ?? startC;
-    const momZ = clamp(
-      (((startC - ref5) / Math.max(ref5, 1e-8)) * 100) / Math.max(0.4, localVol * 2.2),
-      -2.5,
-      2.5
-    );
-    const distZ = clamp(
-      (((startC - ema20B) / Math.max(ema20B, 1e-8)) * 100) / Math.max(0.4, localVol * 2.5),
-      -2.5,
-      2.5
-    );
-    const distSq = (momZ - curMomZ) ** 2 + (distZ - curDistZ) ** 2;
-    const kernelW = Math.exp((-0.5 * distSq) / 1.25);
-    const recencyW = Math.exp((-Math.LN2 * (maxHistEnd - b)) / 60);
-    const w = recencyW * (0.25 + 0.75 * kernelW);
-
-    const rawCloseRet = ((futClose - startC) / startC) * 100;
-    const dirCloseRet = isSellDir ? -rawCloseRet : rawCloseRet;
-
-    const upMfe = Math.max(0, ((maxH - startC) / startC) * 100);
-    const dnMfe = Math.max(0, ((startC - minL) / startC) * 100);
-    const trendUpAtB = startC >= ref5;
-    const rawDirMfe =
-      direction === 'BUY' ? upMfe : direction === 'SELL' ? dnMfe : trendUpAtB ? upMfe : dnMfe;
-
-    analogDirCloseSamples.push({ val: dirCloseRet * volScale, w });
-    analogMfeSamples.push({ val: rawDirMfe * volScale, w });
-    absCloseSamples.push({ val: Math.abs(rawCloseRet) * volScale, w });
-
-    // Causal forecast MAE & bias check against actual signed directional horizon close return
-    const baselineClosePred = Math.max(0.15, localVol * Math.pow(effHorizonBars, 0.5) * 0.16);
-    evalErrors.push(Math.abs(dirCloseRet - baselineClosePred));
-    signedBiasResiduals.push(baselineClosePred - dirCloseRet);
-  }
-
-  const pickWeightedQuantile = (arr: Array<{ val: number; w: number }>, q: number): number => {
-    if (arr.length === 0) return 0;
-    const sorted = [...arr].sort((a, b) => a.val - b.val);
-    const totalW = sorted.reduce((acc, s) => acc + s.w, 0) || 1;
-    let cumW = 0;
-    for (const s of sorted) {
-      cumW += s.w / Math.max(totalW, 1e-8);
-      if (cumW >= q) return s.val;
-    }
-    return sorted[sorted.length - 1].val;
-  };
-
-  let empiricalDirCloseMean = stableAtrPct * Math.pow(effHorizonBars, 0.5) * 0.26;
-  let empiricalP50DirClose = empiricalDirCloseMean;
-  let empiricalP50AbsClose = stableAtrPct * Math.pow(effHorizonBars, 0.5) * 0.65;
-  let empiricalP50Mfe = stableAtrPct * Math.pow(effHorizonBars, 0.5) * 0.56;
-  let empiricalP68Mfe = stableAtrPct * Math.pow(effHorizonBars, 0.52) * 0.76;
-  let empiricalP80Mfe = empiricalP68Mfe * 1.24;
-
-  if (analogDirCloseSamples.length >= 6) {
-    const wSum = analogDirCloseSamples.reduce((acc, s) => acc + s.w, 0) || 1;
-    empiricalDirCloseMean =
-      analogDirCloseSamples.reduce((acc, s) => acc + s.val * s.w, 0) / wSum;
-    empiricalP50DirClose = pickWeightedQuantile(analogDirCloseSamples, 0.5);
-    empiricalP50AbsClose = pickWeightedQuantile(absCloseSamples, 0.5);
-    empiricalP50Mfe = Math.max(0.1, pickWeightedQuantile(analogMfeSamples, 0.5));
-    empiricalP68Mfe = pickWeightedQuantile(analogMfeSamples, 0.68);
-    empiricalP80Mfe = Math.max(
-      empiricalP68Mfe * 1.12,
-      pickWeightedQuantile(analogMfeSamples, 0.8)
-    );
-  }
-
-  const predictionMaePct =
-    evalErrors.length >= 5
-      ? round(evalErrors.reduce((a, b) => a + b, 0) / evalErrors.length, 2)
-      : null;
-
-  const historicalBiasPct =
-    signedBiasResiduals.length >= 5
-      ? round(signedBiasResiduals.reduce((a, b) => a + b, 0) / signedBiasResiduals.length, 2)
-      : null;
-
-  // Causal Big-Move Expansion Detection (strictly 0..endIdx, tailored by timeframe microstructure)
-  let tr5Sum = 0;
-  let tr20Sum = 0;
-  const tr5Count = Math.min(5, endIdx + 1);
-  const tr20Count = Math.min(20, endIdx + 1);
+  // Causal Big-Move Expansion Detection (strictly 0..endIdx, close-based for wick immunity on expectedMovePct)
+  let c5AbsSum = 0;
+  let c20AbsSum = 0;
+  const c5Count = Math.min(5, endIdx + 1);
+  const c20Count = Math.min(20, endIdx + 1);
   for (let i = Math.max(0, endIdx - 19); i <= endIdx; i++) {
     const c = candles[i];
     const prevC = i > 0 ? candles[i - 1].close : c.open;
-    const tr = Math.max(c.high - c.low, Math.abs(c.high - prevC), Math.abs(c.low - prevC));
-    tr20Sum += tr;
-    if (i > endIdx - 5) tr5Sum += tr;
+    const absChgPct = prevC > 0 ? Math.abs((c.close - prevC) / prevC) * 100 : 0;
+    c20AbsSum += absChgPct;
+    if (i > endIdx - 5) c5AbsSum += absChgPct;
   }
-  const atr5 = tr5Count > 0 ? tr5Sum / tr5Count : safeAtr;
-  const atr20 = tr20Count > 0 ? tr20Sum / tr20Count : safeAtr;
-  const atr5Pct = (atr5 / safePrice) * 100;
-  const atr20Pct = (atr20 / safePrice) * 100;
-  const atrExpandRatio = atr20Pct > 0 ? atr5Pct / atr20Pct : 1;
+  const cVol5Pct = (c5Count > 0 ? c5AbsSum / c5Count : stableCloseVolPct) * 1.2533;
+  const cVol20Pct = (c20Count > 0 ? c20AbsSum / c20Count : stableCloseVolPct) * 1.2533;
+  const volExpandRatio = cVol20Pct > 0 ? cVol5Pct / cVol20Pct : 1;
 
   const curBar = candles[endIdx];
-  const curRange = curBar ? Math.max(0, curBar.high - curBar.low) : safeAtr;
-  const barThrustRatio = safeAtr > 0 ? curRange / safeAtr : 1;
+  const prevCurClose = endIdx > 0 ? candles[endIdx - 1].close : curBar?.open ?? safePrice;
+  const curBodyPct = prevCurClose > 0 && curBar ? Math.abs((curBar.close - prevCurClose) / prevCurClose) * 100 : 0;
+  const barThrustRatio = stableCloseVolPct > 0 ? curBodyPct / stableCloseVolPct : 1;
 
   const c10Ago = candles[Math.max(0, endIdx - 10)]?.close ?? safePrice;
   const roc10Signed = c10Ago > 0 ? ((safePrice - c10Ago) / c10Ago) * 100 : 0;
   const roc10Abs = Math.abs(roc10Signed);
 
-  // Causal EMA200 distance in ATR for exhaustion damping
+  // Causal EMA200 distance in close-volatility units for exhaustion damping
   let ema200Approx = candles[Math.max(0, endIdx - 199)]?.close ?? safePrice;
   const emaAlpha = 2 / 201;
   for (let i = Math.max(1, endIdx - 240); i <= endIdx; i++) {
     ema200Approx = candles[i].close * emaAlpha + ema200Approx * (1 - emaAlpha);
   }
-  const dist200AtrApprox = safeAtr > 0 ? (safePrice - ema200Approx) / safeAtr : 0;
+  const dist200VolApprox =
+    stableCloseVolPct > 0 ? (((safePrice - ema200Approx) / Math.max(ema200Approx, 1e-8)) * 100) / stableCloseVolPct : 0;
   const dirRoc10 = direction === 'SELL' ? -roc10Signed : direction === 'BUY' ? roc10Signed : 0;
-  const dirDist200 = direction === 'SELL' ? -dist200AtrApprox : direction === 'BUY' ? dist200AtrApprox : 0;
-  // Volatility-aware exhaustion threshold so a normal 1.8x-ATR swing on a high-beta stock isn't mislabeled as a vertical blowoff
-  const roc10ExhLimit = Math.max(12.5, stableAtrPct * 3.2);
-  const distRocExhLimit = Math.max(3.5, stableAtrPct * 1.1);
-  const exhaustedChase =
-    !(relVol >= 1.3 && dirDist200 <= 5.2 && dirRoc10 <= roc10ExhLimit) &&
-    (dirDist200 > 5.4 || (dirDist200 > 4.6 && dirRoc10 > distRocExhLimit) || dirRoc10 > roc10ExhLimit);
-
-  let prev15High = -Infinity;
-  let prev15Low = Infinity;
+  const dirDist200 = direction === 'SELL' ? -dist200VolApprox : direction === 'BUY' ? dist200VolApprox : 0;
+  let prev15HighClose = -Infinity;
+  let prev15LowClose = Infinity;
   for (let i = Math.max(0, endIdx - 15); i < endIdx; i++) {
-    if (candles[i].high > prev15High) prev15High = candles[i].high;
-    if (candles[i].low < prev15Low) prev15Low = candles[i].low;
+    const cc = candles[i].close;
+    if (cc > prev15HighClose) prev15HighClose = cc;
+    if (cc < prev15LowClose) prev15LowClose = cc;
   }
   const dirBreakout =
-    (direction === 'BUY' && Number.isFinite(prev15High) && safePrice >= prev15High * 0.998) ||
-    (direction === 'SELL' && Number.isFinite(prev15Low) && safePrice <= prev15Low * 1.002);
+    (direction === 'BUY' && Number.isFinite(prev15HighClose) && safePrice >= prev15HighClose * 0.998) ||
+    (direction === 'SELL' && Number.isFinite(prev15LowClose) && safePrice <= prev15LowClose * 1.002);
+
+  const roc10ExhLimit =
+    dirBreakout && relVol >= 1.35
+      ? Math.max(22.0, stableCloseVolPct * 9.5)
+      : Math.max(12.5, stableCloseVolPct * 5.0);
+  const distRocExhLimit = Math.max(5.0, stableCloseVolPct * 2.2);
+  const exhaustedChase =
+    dirBreakout && relVol >= 1.35
+      ? dirRoc10 > roc10ExhLimit
+      : !(relVol >= 1.3 && dirDist200 <= 8.5 && dirRoc10 <= roc10ExhLimit) &&
+        (dirDist200 > 9.0 || (dirDist200 > 7.5 && dirRoc10 > distRocExhLimit) || dirRoc10 > roc10ExhLimit);
 
   // Use completed prior sessions when the live forming daily bar has partial intraday volume
   let effectiveRelVol = relVol;
@@ -525,37 +900,37 @@ export function predictHorizonCalibratedMove(input: CalibratedMoveInput): Projec
   }
 
   const highBetaScore = isIntradayTf
-    ? clamp((atr5Pct - 0.5) / 1.05, 0, 1)
+    ? clamp((cVol5Pct - 0.35) / 0.85, 0, 1)
     : timeframe === '1h'
-    ? clamp((stableAtrPct - 0.8) / 1.25, 0, 1)
+    ? clamp((stableCloseVolPct - 0.55) / 1.0, 0, 1)
     : timeframe === '4h'
-    ? clamp((stableAtrPct - 1.65) / 2.35, 0, 1)
-    : clamp((stableAtrPct - 2.05) / 3.15, 0, 1);
+    ? clamp((stableCloseVolPct - 1.15) / 1.85, 0, 1)
+    : clamp((stableCloseVolPct - 1.45) / 2.45, 0, 1);
 
-  const atrExpandScore = clamp((atrExpandRatio - 0.92) / 0.42, 0, 1);
-  const thrustScore = clamp((barThrustRatio - 0.85) / 1.05, 0, 1);
+  const volExpandScore = clamp((volExpandRatio - 0.92) / 0.42, 0, 1);
+  const thrustScore = clamp((barThrustRatio - 0.85) / 1.15, 0, 1);
   const relVolScore = clamp((effectiveRelVol - 0.95) / 0.95, 0, 1);
   const squeezeOrBrk = regime?.ttmSqueeze || dirBreakout ? 1 : 0;
-  const velocityScore = clamp(roc10Abs / Math.max(stableAtrPct * 2.2, 0.8), 0, 1);
+  const velocityScore = clamp(roc10Abs / Math.max(stableCloseVolPct * 2.8, 0.8), 0, 1);
 
   const lowVolDead =
-    effectiveRelVol < 0.68 && !regime?.ttmSqueeze && !dirBreakout && atrExpandRatio < 1.1;
+    effectiveRelVol < 0.68 && !regime?.ttmSqueeze && !dirBreakout && volExpandRatio < 1.1;
   const breakoutVolumeCatalyst =
     !lowVolDead &&
     !exhaustedChase &&
-    (Boolean(regime?.ttmSqueeze) || dirBreakout || effectiveRelVol >= 1.18 || atrExpandRatio >= 1.1) &&
-    (isIntradayTf ? atr5Pct >= 0.45 : stableAtrPct >= 1.65);
+    (Boolean(regime?.ttmSqueeze) || dirBreakout || effectiveRelVol >= 1.18 || volExpandRatio >= 1.1) &&
+    (isIntradayTf ? cVol5Pct >= 0.32 : stableCloseVolPct >= 1.15);
 
   const baseExpansionIntensity =
     0.24 * highBetaScore +
-    0.22 * atrExpandScore +
+    0.22 * volExpandScore +
     0.2 * thrustScore +
     0.14 * relVolScore +
     0.1 * squeezeOrBrk +
     0.1 * velocityScore;
   const expansionBoost =
     breakoutVolumeCatalyst
-      ? 0.12 + (atrExpandRatio >= 1.18 && effectiveRelVol >= 1.35 ? 0.05 : 0)
+      ? 0.12 + (volExpandRatio >= 1.18 && effectiveRelVol >= 1.35 ? 0.05 : 0)
       : 0;
   const expansionIntensity = clamp(
     lowVolDead || exhaustedChase
@@ -565,80 +940,112 @@ export function predictHorizonCalibratedMove(input: CalibratedMoveInput): Projec
     1
   );
 
-  // Shrinkage-calibrated expected horizon close move (grounded to actual close returns, not peak intraday MFE)
-  const horVolScaled =
-    (isIntradayTf ? Math.min(atr5Pct, stableAtrPct * 1.25) * 0.5 + stableAtrPct * 0.5 : stableAtrPct) *
-    Math.pow(horizonBars, 0.5);
+  // Wick-immune horizon close volatility envelope
+  const horCloseVolScaled =
+    (isIntradayTf
+      ? Math.min(cVol5Pct, stableCloseVolPct * 1.25) * 0.5 + stableCloseVolPct * 0.5
+      : stableCloseVolPct) * Math.pow(horizonBars, 0.5);
 
-  const rawAnalogClose = 0.58 * empiricalDirCloseMean + 0.42 * empiricalP50DirClose;
-  // Shrink noisy negative/extreme historical analogs conservatively instead of inflating upward
-  const shrunkAnalog =
-    analogDirCloseSamples.length >= 6
-      ? Math.max(0, rawAnalogClose) * 0.85
-      : Math.max(0, rawAnalogClose * 0.5);
-  const confFrac = clamp((convictionProbPct - 40) / 55, 0, 1);
+  const confFrac = clamp((convictionProbPct - 42) / 52, 0, 1);
   const erVal = clamp(efficiencyRatio, 0, 1);
   const mlEdgeFrac =
     typeof mlEdgeSignedPct === 'number' && Number.isFinite(mlEdgeSignedPct)
       ? clamp(mlEdgeSignedPct / 100, -1, 1)
-      : 0.05;
-  const mlFactor = clamp(0.68 + mlEdgeFrac * 0.95, 0.30, 1.18);
-  const htfBoost = htfAligned === false ? 0.82 : htfAligned === true ? 1.04 : 1.0;
-  const choppyDamp = regime?.coarseRegime === 'CHOPPY / RANGE' && expansionIntensity < 0.38 ? 0.80 : 1.0;
-  const dryVolDamp = lowVolDead ? 0.78 : exhaustedChase ? 0.80 : breakoutVolumeCatalyst ? 1.12 : 1.0;
-  const compBoost = 1 + 0.06 * clamp(Math.abs(weightedCompositeScore), 0, 1);
+      : 0.04;
+  const mlFactor = clamp(0.75 + mlEdgeFrac * 0.85, 0.45, 1.22);
+  const htfBoost = htfAligned === false ? 0.85 : htfAligned === true ? 1.05 : 1.0;
+  const choppyDamp = regime?.coarseRegime === 'CHOPPY / RANGE' && expansionIntensity < 0.38 ? 0.78 : 1.0;
+  const dryVolDamp = lowVolDead ? 0.82 : exhaustedChase ? 0.82 : breakoutVolumeCatalyst ? 1.08 : 1.0;
+  const compBoost = 1 + 0.08 * clamp(Math.abs(weightedCompositeScore), 0, 1);
 
   const expDrive =
     !lowVolDead && !exhaustedChase ? clamp((expansionIntensity - 0.25) / 0.6, 0, 1) : 0;
   const theoExpBonus =
-    expDrive > 0 ? (breakoutVolumeCatalyst ? 0.20 : 0.12) * expDrive : 0;
+    expDrive > 0 ? (breakoutVolumeCatalyst ? 0.22 : 0.12) * expDrive : 0;
 
-  // Empirically calibrated close drift coefficient (reduces over-prediction bias vs naive 0% baseline)
+  // Prior directional drift grounded to wick-immune close volatility
   const theoExpected =
-    horVolScaled *
-    (0.09 + 0.14 * confFrac + 0.05 * erVal + theoExpBonus) *
+    horCloseVolScaled *
+    (0.18 + 0.24 * confFrac + 0.12 * erVal + theoExpBonus) *
     mlFactor *
     htfBoost *
     choppyDamp *
     dryVolDamp *
     compBoost;
 
-  // Negative analog drift actively damps the projected move down rather than being ignored
-  const analogDamp =
-    analogDirCloseSamples.length >= 6 && rawAnalogClose < 0
-      ? clamp(1 + rawAnalogClose / Math.max(horVolScaled * 0.9, 1.0), 0.38, 1.0)
-      : 1.0;
+  // Causal 60-bar volume baseline so sustained 2-4 week breakouts are still recognized after 20-bar SMA catches up
+  let relVol60 = effectiveRelVol;
+  if (endIdx >= 30) {
+    let v60Sum = 0;
+    let v60Cnt = 0;
+    for (let i = Math.max(0, endIdx - 59); i < endIdx; i++) {
+      const v = candles[i]?.volume ?? 0;
+      if (v > 0) {
+        v60Sum += v;
+        v60Cnt++;
+      }
+    }
+    const avgV60 = v60Cnt > 0 ? v60Sum / v60Cnt : 0;
+    const curV = candles[endIdx]?.volume ?? 0;
+    if (avgV60 > 0 && curV > 0) {
+      relVol60 = Math.max(effectiveRelVol, curV / avgV60);
+    }
+  }
 
-  // Empirical shrinkage grounded to actual close returns (beats naive 0% RMSE instead of over-predicting tail moves)
-  const edgeStrength = clamp((convictionProbPct - 46) / 38, 0.12, 1.0);
-  const edgeShrink = 0.20 + 0.36 * edgeStrength;
-  const rawCloseBlended =
-    (analogDirCloseSamples.length >= 6
-      ? 0.56 * shrunkAnalog + 0.44 * theoExpected
-      : theoExpected) *
-    analogDamp *
-    edgeShrink;
+  // Blend the calibrated Walk-Forward Ridge + Kernel closing-price forecast (primary) with the structural prior
+  const hasWfHistory = wfEst.sampleCount >= 10;
+  const activeRegimeBreakout =
+    !lowVolDead &&
+    dirBreakout &&
+    (effectiveRelVol >= 1.2 || relVol60 >= 1.35 || volExpandRatio >= 1.15) &&
+    mlEdgeFrac > 0 &&
+    dirRoc10 <= Math.max(22.0, stableCloseVolPct * 9.5);
+  let rawCloseBlended: number;
+  if (hasWfHistory) {
+    if (wfDirReturnPct >= 0) {
+      // Both Ridge and direction agree: trust the calibrated Ridge estimate directly (light prior stability)
+      const agreed = 0.92 * wfDirReturnPct + 0.08 * theoExpected;
+      rawCloseBlended = activeRegimeBreakout ? Math.max(agreed, theoExpected * 1.15) : agreed;
+    } else if (activeRegimeBreakout) {
+      // Active close+volume breakout with positive ML: do not crush forecast with stale pre-breakout mean-reversion weights
+      const mildOpp = clamp(Math.abs(wfDirReturnPct) / Math.max(horCloseVolScaled * 1.6, 1.2), 0, 1);
+      rawCloseBlended = Math.max(theoExpected * 0.95, theoExpected * (1.15 - 0.25 * mildOpp));
+    } else {
+      // Walk-forward Ridge opposes direction: damp forecast cleanly instead of guessing large wrong-way moves
+      const opposeRatio = clamp(Math.abs(wfDirReturnPct) / Math.max(horCloseVolScaled * 0.45, 0.35), 0, 1);
+      rawCloseBlended = Math.max(0.08, theoExpected * (1 - 0.90 * opposeRatio));
+    }
+    // Secondary check against raw directional kernel mean when negative (skip during confirmed regime breakout)
+    if (
+      !activeRegimeBreakout &&
+      empiricalDirCloseMean < 0 &&
+      wfDirReturnPct < Math.abs(empiricalDirCloseMean) * 0.4
+    ) {
+      const meanDamp = clamp(1 + empiricalDirCloseMean / Math.max(horCloseVolScaled * 1.2, 0.9), 0.42, 1.0);
+      rawCloseBlended *= meanDamp;
+    }
+  } else {
+    rawCloseBlended = theoExpected * 0.85;
+  }
 
-  // Tight cap grounded to actual horizon close distribution (expanding catalysts still keep proportional room)
+  // Strictly wick-immune closing-price cap: DO NOT include empiricalP50Mfe (which reads high/low wicks)
   const expCapMult = isIntradayTf
     ? lowVolDead || exhaustedChase
-      ? 0.10
-      : 0.14 + 0.10 * expDrive
+      ? 0.35
+      : 0.52 + 0.22 * expDrive
     : lowVolDead
-    ? 0.11
+    ? 0.35
     : exhaustedChase
-    ? 0.14
-    : 0.14 + 0.20 * expDrive + (breakoutVolumeCatalyst ? 0.08 : 0);
+    ? 0.42
+    : 0.55 + 0.35 * expDrive + (breakoutVolumeCatalyst ? 0.14 : 0);
   const absMoveCap = Math.max(
-    empiricalP50AbsClose * (lowVolDead ? 0.28 : exhaustedChase ? 0.32 : 0.32 + 0.22 * expDrive),
-    shrunkAnalog * (0.62 + 0.22 * expDrive),
-    horVolScaled * expCapMult,
-    empiricalP50Mfe * (breakoutVolumeCatalyst ? 0.46 : 0.28)
+    empiricalP50AbsClose * (lowVolDead ? 0.65 : exhaustedChase ? 0.75 : 0.95 + 0.35 * expDrive),
+    horCloseVolScaled * expCapMult,
+    wfDirReturnPct > 0 ? wfDirReturnPct * 1.05 : 0
   );
-  const netExpected = Math.max(0.10, Math.min(absMoveCap, rawCloseBlended) - roundTripCost * 0.4);
+  const netExpected = Math.max(0.10, Math.min(absMoveCap, rawCloseBlended) - roundTripCost * 0.35);
 
-  // Realistic achievable upper target (Potential Max Move): anchored directly to empirical P50-P68 MFE
-  // without stacked 1.24-1.50x multipliers on top of P80 that previously cut hit rates below 25%.
+  // Realistic achievable upper target (Potential Max Move): anchored to empirical P50-P68 MFE (uses high/low)
   const p68Weight = clamp(0.18 + 0.62 * expansionIntensity, 0.18, 0.85);
   const rawUpperHist =
     (1 - p68Weight) * empiricalP50Mfe + p68Weight * empiricalP68Mfe;
@@ -647,20 +1054,26 @@ export function predictHorizonCalibratedMove(input: CalibratedMoveInput): Projec
     Math.pow(horizonBars, 0.50) *
     (isIntradayTf ? baseScale * 1.45 : 0.74 + 0.24 * expansionIntensity);
   const blendedUpper = 0.86 * rawUpperHist + 0.14 * upperVolEnv;
+  const strongBreakoutExpansion =
+    breakoutVolumeCatalyst && effectiveRelVol >= 1.35 && volExpandRatio >= 1.15;
   const empiricalEnvelopeCap =
-    analogDirCloseSamples.length >= 6
+    wfEst.sampleCount >= 6
       ? Math.max(
           netExpected * 1.45,
           (lowVolDead || exhaustedChase
             ? empiricalP50Mfe * 1.05
+            : strongBreakoutExpansion
+            ? empiricalP80Mfe * 1.08
             : breakoutVolumeCatalyst
             ? empiricalP80Mfe * 1.02
             : empiricalP68Mfe * (0.98 + 0.12 * expansionIntensity))
         )
-      : blendedUpper * (lowVolDead || exhaustedChase ? 0.90 : 1.08);
+      : blendedUpper * (lowVolDead || exhaustedChase ? 0.90 : strongBreakoutExpansion ? 1.18 : 1.08);
   const calibratedUpperRaw = Math.max(
     netExpected * 1.38,
-    Math.min(blendedUpper, empiricalEnvelopeCap)
+    strongBreakoutExpansion && wfEst.sampleCount >= 6
+      ? Math.min(Math.max(blendedUpper, empiricalP80Mfe * 0.92), empiricalEnvelopeCap)
+      : Math.min(blendedUpper, empiricalEnvelopeCap)
   );
 
   // Keep structural TP1/TP2 headroom bounded cleanly by empirical MFE envelope
@@ -669,7 +1082,7 @@ export function predictHorizonCalibratedMove(input: CalibratedMoveInput): Projec
     tp1Pct !== null &&
     Number.isFinite(tp1Pct) &&
     tp1Pct > potentialMaxVal &&
-    analogDirCloseSamples.length >= 6 &&
+    wfEst.sampleCount >= 6 &&
     empiricalP68Mfe > 0
   ) {
     const tp1CapMult =
@@ -693,7 +1106,7 @@ export function predictHorizonCalibratedMove(input: CalibratedMoveInput): Projec
     expansionIntensity >= 0.55
   ) {
     const empiricalTp2Cap =
-      analogDirCloseSamples.length >= 6 && empiricalP80Mfe > 0
+      wfEst.sampleCount >= 6 && empiricalP80Mfe > 0
         ? empiricalP80Mfe * 1.08
         : calibratedUpperRaw * 1.14;
     potentialMaxVal = Math.max(

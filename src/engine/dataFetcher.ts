@@ -1,11 +1,6 @@
 import { OHLCV, MarketType, Timeframe } from '../types/market';
 import { US_MARKET_DIRECTORY } from './universe';
 import { validateAndCleanCandles } from './dataValidation';
-import {
-  KeyHealthPool,
-  collectEnvApiKeys,
-  classifyKeyCooldownMs,
-} from './apiKeyFailover';
 
 interface CacheEntry {
   timestamp: number;
@@ -24,26 +19,15 @@ const MAX_CACHE_ENTRIES = 18000;
 let yahooHostCounter = 0;
 const yahooHostCooldowns = [0, 0]; // independent per query1 / query2 host
 
-// Alpha Vantage per-key rate-limit pacer & cooldown (free keys allow 1 req/sec & 25 req/day)
-const ALPHAVANTAGE_KEY_NAME_PATTERN = /^ALPHAVANTAGE_(?:BACKUP_)?API_KEY(?:S|_\d+)?$/i;
-const alphaVantageKeyHealth = new KeyHealthPool();
+// Alpha Vantage rate-limit pacer & cooldown (free keys allow 1 req/sec & 25 req/day)
+let alphaVantageCooldownUntil = 0;
 let alphaVantageNextAllowedAt = 0;
 let alphaVantageQueueTail: Promise<void> = Promise.resolve();
 
-function isValidAlphaVantageKey(candidate: string | undefined): candidate is string {
-  if (!candidate) return false;
-  const trimmed = candidate.trim();
-  return trimmed.length >= 8 && !/\s/.test(trimmed);
-}
-
-function getAlphaVantageApiKeys(): string[] {
-  if (typeof process === 'undefined' || !process.env) return [];
-  const keys = collectEnvApiKeys(
-    process.env,
-    ALPHAVANTAGE_KEY_NAME_PATTERN,
-    isValidAlphaVantageKey
-  );
-  return alphaVantageKeyHealth.orderKeys(keys);
+function getAlphaVantageApiKey(): string | null {
+  if (typeof process === 'undefined' || !process.env) return null;
+  const key = process.env.ALPHAVANTAGE_API_KEY?.trim();
+  return key && key.length >= 8 ? key : null;
 }
 
 const YAHOO_TIMEFRAME_MAP: Record<Timeframe, { interval: string; range: string }> = {
@@ -83,8 +67,7 @@ async function fetchYahooChartInternal(
   timeoutMs: number = 4500,
   market: MarketType = 'stocks',
   rangeOverride?: string,
-  periodRangeSec?: { period1: number; period2: number },
-  includePrePost: boolean = false
+  periodRangeSec?: { period1: number; period2: number }
 ): Promise<FetchResultInternal> {
   const mapped = YAHOO_TIMEFRAME_MAP[timeframe];
   const interval = mapped.interval;
@@ -116,8 +99,7 @@ async function fetchYahooChartInternal(
       const rangeQuery = periodRangeSec
         ? `period1=${Math.floor(periodRangeSec.period1)}&period2=${Math.floor(periodRangeSec.period2)}`
         : `range=${range}`;
-      const extParam = includePrePost && timeframe !== '1d' ? '&includePrePost=true' : '';
-      const url = `https://${host}/v8/finance/chart/${encodeURIComponent(symbol)}?interval=${interval}&${rangeQuery}${extParam}`;
+      const url = `https://${host}/v8/finance/chart/${encodeURIComponent(symbol)}?interval=${interval}&${rangeQuery}`;
       const timeoutSig = AbortSignal.timeout(remaining);
       const signal = externalSignal
         ? AbortSignal.any([externalSignal, timeoutSig])
@@ -318,11 +300,14 @@ function parseAlphaVantageTimestamp(rawTs: string): number {
 }
 
 async function runAlphaVantageSlot<T>(task: () => Promise<T>): Promise<T | null> {
+  if (Date.now() < alphaVantageCooldownUntil) return null;
   const run = alphaVantageQueueTail.then(async () => {
+    if (Date.now() < alphaVantageCooldownUntil) return null;
     const waitMs = alphaVantageNextAllowedAt - Date.now();
     if (waitMs > 0) {
       await sleepAbortable(waitMs);
     }
+    if (Date.now() < alphaVantageCooldownUntil) return null;
     alphaVantageNextAllowedAt = Date.now() + 1150;
     return task();
   });
@@ -331,8 +316,8 @@ async function runAlphaVantageSlot<T>(task: () => Promise<T>): Promise<T | null>
 }
 
 /**
- * Fetch market candles from Alpha Vantage when ALPHAVANTAGE_API_KEY (or _2/_BACKUP/comma list) is configured server-side.
- * Automatically paces requests (1.15s interval), cools down exhausted keys, and switches to the next configured key.
+ * Fetch market candles from Alpha Vantage when ALPHAVANTAGE_API_KEY is configured server-side.
+ * Automatically paces requests (1.15s interval) and backs off cleanly if quota/rate-limit is reached.
  */
 export async function fetchAlphaVantageCandles(
   symbol: string,
@@ -342,110 +327,80 @@ export async function fetchAlphaVantageCandles(
   externalSignal?: AbortSignal,
   timeoutMs: number = 5000
 ): Promise<OHLCV[] | null> {
-  const apiKeys = getAlphaVantageApiKeys();
-  if (apiKeys.length === 0 || externalSignal?.aborted) {
+  const apiKey = getAlphaVantageApiKey();
+  if (!apiKey || externalSignal?.aborted || Date.now() < alphaVantageCooldownUntil) {
     return null;
   }
   if (timeframe === '4h' && minBars > 25) {
     return null;
   }
 
-  for (const apiKey of apiKeys) {
+  return runAlphaVantageSlot(async () => {
     if (externalSignal?.aborted) return null;
-    if (alphaVantageKeyHealth.isCooledDown(apiKey)) continue;
+    try {
+      const cleanSym = symbol.trim().toUpperCase();
+      const query =
+        timeframe === '1d'
+          ? `function=TIME_SERIES_DAILY&symbol=${encodeURIComponent(cleanSym)}&outputsize=compact`
+          : `function=TIME_SERIES_INTRADAY&symbol=${encodeURIComponent(cleanSym)}&interval=${AV_INTRADAY_MAP[timeframe]}&outputsize=compact`;
 
-    const result = await runAlphaVantageSlot(async () => {
-      if (externalSignal?.aborted) return { candles: null, retryNextKey: false };
-      try {
-        const cleanSym = symbol.trim().toUpperCase();
-        const query =
-          timeframe === '1d'
-            ? `function=TIME_SERIES_DAILY&symbol=${encodeURIComponent(cleanSym)}&outputsize=compact`
-            : `function=TIME_SERIES_INTRADAY&symbol=${encodeURIComponent(cleanSym)}&interval=${AV_INTRADAY_MAP[timeframe]}&outputsize=compact`;
+      const url = `https://www.alphavantage.co/query?${query}&apikey=${encodeURIComponent(apiKey)}`;
+      const timeoutSig = AbortSignal.timeout(timeoutMs);
+      const signal = externalSignal ? AbortSignal.any([externalSignal, timeoutSig]) : timeoutSig;
+      const res = await fetch(url, {
+        headers: { Accept: 'application/json' },
+        signal,
+      });
+      if (!res.ok) return null;
 
-        const url = `https://www.alphavantage.co/query?${query}&apikey=${encodeURIComponent(apiKey)}`;
-        const timeoutSig = AbortSignal.timeout(timeoutMs);
-        const signal = externalSignal ? AbortSignal.any([externalSignal, timeoutSig]) : timeoutSig;
-        const res = await fetch(url, {
-          headers: { Accept: 'application/json' },
-          signal,
-        });
-        if (!res.ok) {
-          const cd = classifyKeyCooldownMs(res.status, '');
-          if (cd > 0) alphaVantageKeyHealth.markFailed(apiKey, cd);
-          return { candles: null, retryNextKey: cd > 0 || res.status >= 500 };
+      const data = await res.json();
+      if (!data || typeof data !== 'object') return null;
+
+      const infoMsg = String(data.Information || data.Note || '');
+      if (infoMsg) {
+        const lowerInfo = infoMsg.toLowerCase();
+        if (lowerInfo.includes('25 requests per day') || lowerInfo.includes('daily rate limit')) {
+          alphaVantageCooldownUntil = Date.now() + 60 * 60 * 1000;
+        } else if (lowerInfo.includes('premium')) {
+          return null;
+        } else {
+          alphaVantageCooldownUntil = Date.now() + 3000;
         }
-
-        const data = await res.json();
-        if (!data || typeof data !== 'object') return { candles: null, retryNextKey: false };
-
-        const infoMsg = String(data.Information || data.Note || '');
-        if (infoMsg) {
-          const lowerInfo = infoMsg.toLowerCase();
-          if (lowerInfo.includes('25 requests per day') || lowerInfo.includes('daily rate limit')) {
-            alphaVantageKeyHealth.markFailed(apiKey, 60 * 60 * 1000);
-            return { candles: null, retryNextKey: true };
-          }
-          if (lowerInfo.includes('invalid api call') || lowerInfo.includes('invalid apikey')) {
-            alphaVantageKeyHealth.markFailed(apiKey, 5 * 60 * 1000);
-            return { candles: null, retryNextKey: true };
-          }
-          if (lowerInfo.includes('premium')) {
-            return { candles: null, retryNextKey: false };
-          }
-          alphaVantageKeyHealth.markFailed(apiKey, 3000);
-          return { candles: null, retryNextKey: true };
-        }
-
-        if (data['Error Message']) {
-          const errMsg = String(data['Error Message']).toLowerCase();
-          if (errMsg.includes('invalid api') && errMsg.includes('key')) {
-            alphaVantageKeyHealth.markFailed(apiKey, 5 * 60 * 1000);
-            return { candles: null, retryNextKey: true };
-          }
-          return { candles: null, retryNextKey: false };
-        }
-
-        const seriesKey = Object.keys(data).find((k) => k.toLowerCase().includes('time series'));
-        if (!seriesKey || !data[seriesKey] || typeof data[seriesKey] !== 'object') {
-          return { candles: null, retryNextKey: false };
-        }
-
-        const seriesObj = data[seriesKey] as Record<string, Record<string, string>>;
-        const rawCandles: OHLCV[] = [];
-        for (const [ts, bar] of Object.entries(seriesObj)) {
-          const time = parseAlphaVantageTimestamp(ts);
-          if (!Number.isFinite(time)) continue;
-          const open = parseFloat(bar['1. open'] ?? bar['1a. open (USD)'] ?? '');
-          const high = parseFloat(bar['2. high'] ?? bar['2a. high (USD)'] ?? '');
-          const low = parseFloat(bar['3. low'] ?? bar['3a. low (USD)'] ?? '');
-          const close = parseFloat(bar['4. close'] ?? bar['4a. close (USD)'] ?? '');
-          const volume = parseFloat(bar['5. volume'] ?? '0') || 0;
-          if (open > 0 && high > 0 && low > 0 && close > 0 && isFinite(close)) {
-            rawCandles.push({ time, open, high, low, close, volume });
-          }
-        }
-
-        if (rawCandles.length === 0) return { candles: null, retryNextKey: false };
-        rawCandles.sort((a, b) => a.time - b.time);
-
-        alphaVantageKeyHealth.markSucceeded(apiKey);
-        const aggregated = timeframe === '4h' ? aggregateTo4H(rawCandles) : rawCandles;
-        const validated = validateAndCleanCandles(aggregated, timeframe, market);
-        return {
-          candles: validated.candles.length >= minBars ? validated.candles : null,
-          retryNextKey: false,
-        };
-      } catch {
-        return { candles: null, retryNextKey: true };
+        return null;
       }
-    });
 
-    if (result?.candles) return result.candles;
-    if (!result?.retryNextKey) return null;
-  }
+      if (data['Error Message']) return null;
 
-  return null;
+      const seriesKey = Object.keys(data).find((k) => k.toLowerCase().includes('time series'));
+      if (!seriesKey || !data[seriesKey] || typeof data[seriesKey] !== 'object') {
+        return null;
+      }
+
+      const seriesObj = data[seriesKey] as Record<string, Record<string, string>>;
+      const rawCandles: OHLCV[] = [];
+      for (const [ts, bar] of Object.entries(seriesObj)) {
+        const time = parseAlphaVantageTimestamp(ts);
+        if (!Number.isFinite(time)) continue;
+        const open = parseFloat(bar['1. open'] ?? bar['1a. open (USD)'] ?? '');
+        const high = parseFloat(bar['2. high'] ?? bar['2a. high (USD)'] ?? '');
+        const low = parseFloat(bar['3. low'] ?? bar['3a. low (USD)'] ?? '');
+        const close = parseFloat(bar['4. close'] ?? bar['4a. close (USD)'] ?? '');
+        const volume = parseFloat(bar['5. volume'] ?? '0') || 0;
+        if (open > 0 && high > 0 && low > 0 && close > 0 && isFinite(close)) {
+          rawCandles.push({ time, open, high, low, close, volume });
+        }
+      }
+
+      if (rawCandles.length === 0) return null;
+      rawCandles.sort((a, b) => a.time - b.time);
+
+      const aggregated = timeframe === '4h' ? aggregateTo4H(rawCandles) : rawCandles;
+      const validated = validateAndCleanCandles(aggregated, timeframe, market);
+      return validated.candles.length >= minBars ? validated.candles : null;
+    } catch {
+      return null;
+    }
+  });
 }
 
 function aggregateTo4H(candles1h: OHLCV[]): OHLCV[] {
@@ -633,7 +588,7 @@ export async function probeYahooSparkBatch(
   }
 
   const hosts = ['query1.finance.yahoo.com', 'query2.finance.yahoo.com'];
-  const WORKER_COUNT = Math.min(18, chunks.length);
+  const WORKER_COUNT = Math.min(8, chunks.length);
   let nextChunkIdx = 0;
 
   const markDead = (sym: string, ts: number) => {
@@ -746,8 +701,6 @@ export function peekMarketCandlesCache(
 export interface MarketCandleFetchOptions {
   useAlphaVantage?: boolean;
   asOfMs?: number | null;
-  bypassCache?: boolean;
-  includePrePost?: boolean;
 }
 
 /**
@@ -766,10 +719,9 @@ export async function getMarketCandlesStrict(
   if (externalSignal?.aborted) return null;
 
   const { yahooRange, windowTag } = resolveHistoricalFetchWindow(market, timeframe, options.asOfMs);
-  const extFlag = Boolean(options.includePrePost) && timeframe !== '1d';
-  const cacheKey = `${symbol}:${market}:${timeframe}:${windowTag}${extFlag ? ':ext' : ''}`;
+  const cacheKey = `${symbol}:${market}:${timeframe}:${windowTag}`;
   const now = Date.now();
-  const cached = options.bypassCache ? undefined : memoryCache.get(cacheKey);
+  const cached = memoryCache.get(cacheKey);
   if (cached && now - cached.timestamp < CACHE_TTL_MS) {
     return cached.data.length >= minBars ? cached.data : null;
   }
@@ -792,7 +744,7 @@ export async function getMarketCandlesStrict(
   }
 
   const allowAlphaVantageFallback =
-    Boolean(options.useAlphaVantage) && getAlphaVantageApiKeys().length > 0 && options.asOfMs == null;
+    Boolean(options.useAlphaVantage) && Boolean(getAlphaVantageApiKey()) && options.asOfMs == null;
 
   const fetchPromise = (async (): Promise<OHLCV[] | null> => {
     let candles: OHLCV[] | null = null;
@@ -806,9 +758,7 @@ export async function getMarketCandlesStrict(
         externalSignal,
         timeoutMs,
         market,
-        yahooRange,
-        undefined,
-        extFlag
+        yahooRange
       );
       candles = res.candles;
       transient = res.transient;
@@ -909,8 +859,6 @@ export async function getMarketCandlesWithMeta(
     {
       useAlphaVantage: options.asOfMs == null,
       asOfMs: options.asOfMs,
-      bypassCache: options.bypassCache,
-      includePrePost: options.includePrePost,
     }
   );
   if (live) {

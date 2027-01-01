@@ -121,77 +121,7 @@ const COMPANY_NAME_ALIASES: Array<[RegExp, string]> = [
 ];
 
 const UNLISTED_TICKER_CONTEXT_RE =
-  /\b(?:stock|stocks|ticker|analyze|analysis|check|search|signal|signals|news|chart|price|buy|sell|trade|hold|setup|catalyst|earnings|forecast|prediction|target|outlook|valuation|fundamental|technical|about|for|give|show|entry|stop|worth|should|thoughts)\b/i;
-
-const COMMON_ENGLISH_WORDS = new Set([
-  'a', 'able', 'about', 'above', 'acid', 'act', 'add', 'ads', 'after', 'again', 'age', 'ago',
-  'air', 'all', 'also', 'am', 'an', 'and', 'any', 'app', 'apps', 'are', 'area', 'arm', 'arms',
-  'art', 'as', 'ask', 'at', 'away', 'baby', 'back', 'bad', 'bank', 'bar', 'bars', 'base', 'be',
-  'bear', 'beat', 'been', 'best', 'bet', 'beta', 'big', 'bill', 'bit', 'blue', 'body', 'bond',
-  'book', 'both', 'box', 'boy', 'bull', 'burn', 'bus', 'but', 'buy', 'buys', 'by', 'call',
-  'calm', 'came', 'can', 'cap', 'car', 'card', 'care', 'case', 'cash', 'cat', 'ceo', 'cfo',
-  'chat', 'chip', 'city', 'clean', 'clear', 'club', 'code', 'cold', 'come', 'cool', 'copy',
-  'core', 'cost', 'cut', 'cuts', 'daily', 'data', 'date', 'day', 'days', 'deal', 'debt', 'deep',
-  'did', 'die', 'dip', 'do', 'does', 'done', 'door', 'down', 'draw', 'drop', 'due', 'dump',
-  'each', 'earn', 'easy', 'edge', 'edit', 'else', 'end', 'ends', 'even', 'ever', 'exit', 'eye',
-  'eyes', 'face', 'fact', 'fail', 'fair', 'fall', 'far', 'fast', 'fear', 'fed', 'feed', 'feel',
-  'fees', 'few', 'file', 'fill', 'find', 'fine', 'fire', 'firm', 'five', 'flat', 'flip', 'flow',
-  'fly', 'food', 'foot', 'for', 'form', 'four', 'free', 'from', 'full', 'fun', 'fund', 'gain',
-  'game', 'gap', 'gaps', 'gas', 'gave', 'get', 'gets', 'give', 'glad', 'go', 'goal', 'goes',
-  'gold', 'gone', 'good', 'got', 'grow', 'guy', 'had', 'half', 'halt', 'hand', 'hard', 'has',
-  'have', 'head', 'hear', 'heat', 'held', 'hell', 'help', 'her', 'here', 'hey', 'hi', 'high',
-  'him', 'his', 'hit', 'hits', 'hold', 'home', 'hope', 'hot', 'hour', 'how', 'huge', 'hurt',
-  'idea', 'if', 'in', 'info', 'into', 'is', 'it', 'its', 'job', 'jobs', 'join', 'just', 'keep',
-  'key', 'keys', 'kind', 'knew', 'know', 'lack', 'land', 'last', 'late', 'law', 'laws', 'lead',
-  'left', 'less', 'let', 'lets', 'life', 'lift', 'like', 'line', 'link', 'list', 'live', 'load',
-  'loan', 'lock', 'long', 'look', 'lose', 'loss', 'lost', 'lot', 'lots', 'love', 'low', 'lows',
-  'luck', 'made', 'main', 'make', 'many', 'mark', 'mass', 'math', 'max', 'may', 'me', 'mean',
-  'meet', 'mid', 'mile', 'mind', 'mine', 'miss', 'mix', 'mode', 'more', 'most', 'move', 'much',
-  'must', 'my', 'name', 'near', 'need', 'net', 'new', 'news', 'next', 'nice', 'no', 'none',
-  'nor', 'not', 'note', 'now', 'off', 'oil', 'ok', 'okay', 'old', 'on', 'once', 'one', 'ones',
-  'only', 'onto', 'open', 'or', 'our', 'ours', 'out', 'over', 'own', 'pace', 'page', 'paid',
-  'pain', 'pair', 'part', 'pass', 'past', 'path', 'pay', 'pays', 'peak', 'per', 'pick', 'plan',
-  'play', 'plus', 'pool', 'poor', 'pop', 'pops', 'port', 'post', 'pro', 'pros', 'pull', 'pump',
-  'pure', 'push', 'put', 'puts', 'quiz', 'race', 'rain', 'rank', 'rare', 'rate', 'raw', 'read',
-  'real', 'red', 'reit', 'rest', 'rich', 'ride', 'ring', 'rise', 'risk', 'road', 'role', 'roll',
-  'room', 'root', 'rule', 'run', 'runs', 'safe', 'said', 'sale', 'same', 'save', 'saw', 'say',
-  'says', 'scan', 'sea', 'seat', 'sec', 'see', 'seed', 'seek', 'seem', 'seen', 'self', 'sell',
-  'send', 'sent', 'set', 'sets', 'she', 'ship', 'shop', 'shot', 'show', 'shut', 'side', 'sign',
-  'sir', 'site', 'size', 'skip', 'slow', 'snow', 'so', 'soft', 'sold', 'some', 'soon', 'sort',
-  'spin', 'spot', 'star', 'stay', 'step', 'stop', 'such', 'sum', 'sun', 'sure', 'swap', 'swim',
-  'take', 'talk', 'tall', 'tank', 'tape', 'task', 'tax', 'team', 'tech', 'tell', 'ten', 'term',
-  'test', 'text', 'than', 'that', 'the', 'them', 'then', 'they', 'thin', 'this', 'thus', 'tide',
-  'tier', 'time', 'tiny', 'tip', 'tips', 'to', 'told', 'tone', 'too', 'took', 'tool', 'top',
-  'tour', 'trap', 'tree', 'trim', 'trip', 'true', 'try', 'turn', 'tv', 'two', 'type', 'unit',
-  'up', 'upon', 'us', 'use', 'used', 'user', 'uses', 'very', 'via', 'view', 'vote', 'wait',
-  'walk', 'wall', 'want', 'war', 'warm', 'was', 'wash', 'wave', 'way', 'ways', 'we', 'weak',
-  'week', 'well', 'went', 'were', 'west', 'what', 'when', 'who', 'whom', 'why', 'wide', 'will',
-  'win', 'wins', 'wire', 'wise', 'wish', 'with', 'won', 'word', 'work', 'wrap', 'yard', 'yeah',
-  'year', 'yes', 'yet', 'you', 'your', 'zero', 'zone',
-  'about', 'again', 'ahead', 'below', 'break', 'bring', 'build', 'chart', 'check', 'china',
-  'clear', 'close', 'could', 'crash', 'daily', 'early', 'entry', 'every', 'exact', 'extra',
-  'first', 'focus', 'force', 'found', 'fresh', 'front', 'gains', 'given', 'going', 'grade',
-  'great', 'green', 'group', 'happy', 'heavy', 'helps', 'holds', 'hours', 'house', 'human',
-  'ideal', 'index', 'input', 'large', 'later', 'layer', 'leads', 'learn', 'least', 'level',
-  'light', 'limit', 'lines', 'lists', 'local', 'logic', 'looks', 'lower', 'major', 'makes',
-  'march', 'match', 'maybe', 'means', 'might', 'minus', 'model', 'money', 'month', 'moves',
-  'needs', 'never', 'newer', 'north', 'notes', 'offer', 'often', 'older', 'opens', 'order',
-  'other', 'outer', 'parts', 'pause', 'peaks', 'picks', 'place', 'plain', 'plans', 'plays',
-  'point', 'power', 'press', 'price', 'prime', 'print', 'pulls', 'quick', 'quiet', 'quite',
-  'quote', 'rally', 'range', 'rates', 'ratio', 'reach', 'ready', 'right', 'risks', 'round',
-  'rules', 'sales', 'saved', 'scale', 'scans', 'score', 'seems', 'sells', 'sense', 'serve',
-  'setup', 'shall', 'shape', 'share', 'sharp', 'sheet', 'shift', 'short', 'shown', 'shows',
-  'sides', 'signs', 'since', 'small', 'smart', 'solid', 'sound', 'south', 'space', 'speak',
-  'speed', 'spend', 'split', 'spoke', 'staff', 'stage', 'stand', 'start', 'state', 'stays',
-  'still', 'stock', 'stops', 'store', 'story', 'study', 'style', 'super', 'swing', 'table',
-  'taken', 'takes', 'talks', 'terms', 'tests', 'thank', 'their', 'theme', 'there', 'these',
-  'thing', 'think', 'third', 'those', 'three', 'tight', 'times', 'today', 'total', 'touch',
-  'trade', 'trend', 'tried', 'tries', 'truly', 'turns', 'twice', 'under', 'union', 'units',
-  'until', 'upper', 'upside', 'usage', 'users', 'using', 'usual', 'valid', 'value', 'video',
-  'views', 'voice', 'votes', 'wants', 'watch', 'water', 'weeks', 'whale', 'where', 'which',
-  'while', 'white', 'whole', 'whose', 'woman', 'women', 'words', 'works', 'world', 'worry',
-  'worse', 'worst', 'worth', 'would', 'write', 'wrong', 'years', 'yield', 'young', 'yours',
-]);
+  /\b(?:stock|stocks|ticker|analyze|analysis|check|search|signal|signals|news|chart|price|buy|sell|trade|hold|setup|catalyst|earnings|forecast|prediction|target|outlook|valuation|fundamental|technical)\b/i;
 
 const GENERIC_SINGLE_COMPANY_WORDS = new Set([
   'about', 'active', 'alpha', 'american', 'analyze', 'analysis', 'apex', 'around', 'asset', 'assets',
@@ -346,47 +276,14 @@ export function resolveSymbolsFromText(
     }
   }
 
-  // Resolve lowercase or mixed-case ticker symbols (e.g., "give me the signal for smci", "what about nvda?")
-  // while guarding against everyday English words.
-  if (results.length < maxSymbols) {
-    const trimmedWords = text.trim().split(/\s+/).filter(Boolean);
-    const hasTickerContext =
-      UNLISTED_TICKER_CONTEXT_RE.test(text) || trimmedWords.length <= 6;
-    const anyCaseMatches = Array.from(
-      text.matchAll(/\b[A-Za-z][A-Za-z0-9.-]{1,5}\b/g),
-      (m) => m[0]
-    );
-    for (const rawWord of anyCaseMatches) {
-      if (results.length >= maxSymbols) break;
-      const lower = rawWord.toLowerCase();
-      const upper = rawWord.toUpperCase();
-      if (rawWord === upper) continue; // already checked uppercase above
-      if (EXCLUDED_UPPERCASE_WORDS.has(upper) || COMMON_ENGLISH_WORDS.has(lower)) {
-        continue;
-      }
-      if (!/^[A-Za-z]{2,5}(?:[.-][A-Za-z])?$/.test(rawWord)) continue;
-      if (rawWord.length <= 3 && !hasTickerContext) continue;
-      const hit = lookupUniverse(upper);
-      if (hit) {
-        addSymbol(upper);
-      }
-    }
-  }
-
-  if (results.length === 0) {
+  if (results.length === 0 && upperMatches.length > 0) {
     const trimmed = text.trim();
     const looksLikeTickerLookup =
-      UNLISTED_TICKER_CONTEXT_RE.test(text) || /^[A-Za-z]{2,5}[?!.]*$/.test(trimmed);
+      UNLISTED_TICKER_CONTEXT_RE.test(text) || /^[A-Z]{2,5}[?!.]*$/.test(trimmed);
     if (looksLikeTickerLookup) {
       for (const cand of upperMatches) {
         if (/^[A-Z]{2,5}(?:-[A-Z])?$/.test(cand)) {
           addSymbol(cand);
-        }
-      }
-      if (results.length === 0 && /^[A-Za-z]{2,5}[?!.]*$/.test(trimmed)) {
-        const cleanSingle = trimmed.replace(/[?!.]+$/, '').toUpperCase();
-        if (!EXCLUDED_UPPERCASE_WORDS.has(cleanSingle) && !COMMON_ENGLISH_WORDS.has(cleanSingle.toLowerCase())) {
-          addSymbol(cleanSingle);
         }
       }
     }

@@ -13,6 +13,7 @@ import { fetchMarketBenchmarkData } from '../engine/marketContext';
 import { normalizeSymbol, getAssetIndustry } from '../engine/universe';
 import { safeReadJsonResponse } from '../engine/streamUtils';
 import { CandleChart } from './CandleChart';
+import { PredictivePriceIntelligencePanel } from './PredictivePriceIntelligencePanel';
 import {
   assertNoFuture,
   asOfPayload,
@@ -65,7 +66,7 @@ interface AnalyzerViewProps {
   initialMarket?: MarketType;
   initialHoldDays?: number;
   onUpdateTabMeta?: (title: string, symbol: string, market: MarketType, holdDays: number) => void;
-  onEvaluationReady?: (ev: EvaluationResult, holdDays?: number) => void;
+  onEvaluationReady?: (ev: EvaluationResult) => void;
   onAskAi?: (ev: EvaluationResult, holdDays: number) => void;
 }
 
@@ -221,7 +222,7 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
       setCurrentSymbol(normalized);
       setAiThesis(cached.data.deskSummary);
       setLoading(false);
-      onEvaluationReady?.(cached.data, horizon.holdDays);
+      onEvaluationReady?.(cached.data);
       onUpdateTabMeta?.(`${normalized} · ${horizon.shortLabel}`, normalized, inferredMarket, horizon.holdDays);
       return;
     }
@@ -335,7 +336,7 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
         clientAnalysisCache.set(cacheKey, { ts: Date.now(), data: evalResult });
         setData(evalResult);
         setCurrentSymbol(normalized);
-        onEvaluationReady?.(evalResult, horizon.holdDays);
+        onEvaluationReady?.(evalResult);
         enrichWithAiThesis(evalResult, aiConfigured, asOfMs, asOfTz, reqSeq);
         onUpdateTabMeta?.(`${normalized} · ${horizon.shortLabel}`, normalized, evalResult.market, horizon.holdDays);
         if (evalResult.market !== mkt) {
@@ -690,7 +691,7 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
                         </strong>
                       </span>
                       <span className="tabular-nums">
-                        Est. Close:{' '}
+                        Projected:{' '}
                         <strong
                           className={
                             projectedMove && projectedMove.direction === 'UP'
@@ -820,8 +821,8 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
                   >
                     <div className="text-[9px] font-mono text-slate-400 uppercase whitespace-nowrap">
                       {projectedMove?.direction === 'FLAT'
-                        ? 'Max Target'
-                        : `Max Target (${holdHorizon.shortLabel})`}
+                        ? 'Projected Price'
+                        : `Projected Price (${holdHorizon.shortLabel})`}
                     </div>
                     <div
                       className={`text-xs sm:text-sm font-black font-mono mt-0.5 tabular-nums ${
@@ -832,17 +833,7 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
                           : 'text-amber-300'
                       }`}
                     >
-                      {projectedMove?.direction !== 'FLAT' &&
-                      projectedMove?.extendedPrice != null &&
-                      projectedMove?.extendedMovePct != null ? (
-                        <>
-                          {formatPrice(projectedMove.extendedPrice)}{' '}
-                          <span className="text-[10px] sm:text-xs font-bold opacity-90">
-                            ({projectedMove.extendedMovePct > 0 ? '+' : ''}
-                            {projectedMove.extendedMovePct.toFixed(1)}%)
-                          </span>
-                        </>
-                      ) : projectedMove?.projectedPrice != null ? (
+                      {projectedMove?.projectedPrice != null ? (
                         <>
                           {formatPrice(projectedMove.projectedPrice)}{' '}
                           <span className="text-[10px] sm:text-xs font-bold opacity-90">
@@ -853,7 +844,24 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
                         projectedMove?.headline || '0.0%'
                       )}
                     </div>
-                    <div className="text-[9px] font-mono mt-0.5" aria-hidden="true">&nbsp;</div>
+                    <div className="text-[9px] text-slate-400 font-mono mt-0.5 truncate tabular-nums">
+                      {projectedMove?.direction === 'FLAT' ? (
+                        projectedMove.subtext
+                      ) : (
+                        <>
+                          {data.probabilities?.projectedTargetSource
+                            ? `${data.probabilities.projectedTargetSource} · `
+                            : ''}
+                          {projectedMove?.extendedPrice != null && projectedMove?.extendedMovePct != null
+                            ? `Max ${projectedMove.direction === 'UP' ? 'Target' : 'Drop'}: ${formatPrice(projectedMove.extendedPrice)} (${
+                                projectedMove.extendedMovePct > 0 ? '+' : ''
+                              }${projectedMove.extendedMovePct.toFixed(1)}%)`
+                            : projectedMove
+                            ? projectedMove.subtext
+                            : 'No directional move'}
+                        </>
+                      )}
+                    </div>
                   </div>
                 </div>
               </div>
@@ -1175,6 +1183,12 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
             vp={data.vp}
             entryZone={data.entryZone}
             height={280}
+          />
+
+          {/* Predictive Price Target Intelligence Engine */}
+          <PredictivePriceIntelligencePanel
+            symbol={data.symbol || currentSymbol}
+            asOfMs={activeAsOfMs}
           />
 
           {/* Signal Reasons & Walk-Forward Backtest */}

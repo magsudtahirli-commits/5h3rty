@@ -277,7 +277,6 @@ export interface FundamentalScreenerFilters {
   maxDebtToEbitda: number | null;
   sortBy: FundamentalSortBy;
   universeScope?: 'whole_market' | 'benchmark';
-  includeAllSecurities?: boolean;
   customTickers?: string[];
   maxAnalyze?: number;
   startOffset?: number;

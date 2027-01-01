@@ -324,30 +324,98 @@ export function passesTargetProfitMoveGate(
       ? calExp
       : ev.tpPct ?? 0;
 
-    // Require the AI's estimated close move itself to meet or exceed targetProfitPct
-    // so far-off TP1/TP2/upper-tail levels can no longer pass low-expected-close stocks.
-    const estClosePct = Math.max(calProj, calExp);
-    if (estClosePct + 1e-9 < targetProfitPct) {
+    const tp1 = ev.tpPct ?? 0;
+    const tp2 = ev.tp2Pct ?? 0;
+    const potMax = probs.potentialMaxMovePct ?? 0;
+    const p80Mfe = probs.p80HorizonMfePct;
+    const p50Mfe = probs.p50HorizonMfePct;
+    const expInt = probs.expansionIntensity ?? 0;
+    const relVol = ev.relVol ?? 1;
+    const rsi = ev.rsi ?? 50;
+    const lastInd = ev.indicators?.[ev.indicators.length - 1];
+    const roc10 = lastInd?.roc10 ?? 0;
+    const hasEmpiricalMfe = p80Mfe !== null && p80Mfe !== undefined && Number.isFinite(p80Mfe);
+    const hasP50Mfe = p50Mfe !== null && p50Mfe !== undefined && Number.isFinite(p50Mfe);
+
+    // Block dead-volume falling knives when hunting >= 15% upside moves
+    if (
+      targetProfitPct >= 15 &&
+      ruleDir === 'BUY' &&
+      relVol < 0.72 &&
+      rsi < 38 &&
+      roc10 < -15
+    ) {
       return false;
     }
 
-    // Filter out "fake big-move" stocks whose historical horizon MFE capacity & live expansion
-    // cannot support the requested gain (keeps targetProfitPct === 0 normal scans completely relaxed).
-    const p80Mfe = probs.p80HorizonMfePct;
-    if (p80Mfe !== null && p80Mfe !== undefined && Number.isFinite(p80Mfe)) {
-      const expInt = probs.expansionIntensity ?? 0;
-      const requiredP80 =
-        targetProfitPct * (expInt >= 0.44 ? 0.42 : expInt >= 0.30 ? 0.50 : 0.65);
+    // Explosive volume-expansion breakout path: catches new big movers (like post-base earnings/catalyst
+    // surges) before the trailing 60-bar historical P80 MFE catches up.
+    const isExplosiveBreakout =
+      hasEmpiricalMfe &&
+      relVol >= 1.45 &&
+      expInt >= 0.68 &&
+      p80Mfe >= targetProfitPct * 0.42 &&
+      tp1 >= targetProfitPct * 0.50 &&
+      (!hasP50Mfe || p50Mfe >= targetProfitPct * 0.14) &&
+      (ruleDir !== 'BUY' || (rsi >= 40 && rsi <= 82 && roc10 >= -10));
+
+    // Only let structural TP2 satisfy the target when empirical horizon MFE genuinely backs it.
+    // This eliminates huge uncalibrated TP2 leaks (e.g. 40-170% TP2 on stocks moving 4-5%).
+    const tp2BackedByMfe =
+      !hasEmpiricalMfe ||
+      (p80Mfe >= targetProfitPct * 0.72 &&
+        (potMax >= targetProfitPct * 0.68 ||
+          tp1 >= targetProfitPct * 0.80 ||
+          p80Mfe >= targetProfitPct * 0.92));
+
+    const candidateMaxPct = hasEmpiricalMfe
+      ? Math.max(calProj, calExp, potMax, tp1, tp2BackedByMfe ? tp2 : 0)
+      : Math.max(calProj, calExp, potMax, tp1, tp2);
+
+    if (!isExplosiveBreakout && candidateMaxPct + 1e-9 < targetProfitPct) {
+      return false;
+    }
+
+    // Empirical MFE capacity check (skips only for confirmed explosive volume breakouts above).
+    if (hasEmpiricalMfe && !isExplosiveBreakout) {
+      const strongHistoricalMfe = p80Mfe >= targetProfitPct * 0.92;
+      const hasStrongCalibratedMove =
+        relVol >= 1.3 &&
+        expInt >= 0.42 &&
+        calExp >= targetProfitPct * 0.45 &&
+        (calProj >= targetProfitPct * 0.85 || tp1 >= targetProfitPct * 0.95);
+      const highVolMfeAllowance = relVol >= 1.2 && expInt >= 0.55;
+      const requiredP80 = hasStrongCalibratedMove
+        ? targetProfitPct * 0.58
+        : highVolMfeAllowance
+        ? targetProfitPct * 0.68
+        : targetProfitPct * 0.72;
       if (p80Mfe < requiredP80) {
         return false;
       }
-      const p50Mfe = probs.p50HorizonMfePct;
+
+      // Require real median move capacity OR strong P80 + calibrated move so 4-5% fizzles
+      // cannot pass a 25% Min Gain filter via one distant outlier wick.
+      if (hasP50Mfe) {
+        const minP50 = strongHistoricalMfe
+          ? targetProfitPct * 0.22
+          : hasStrongCalibratedMove
+          ? targetProfitPct * 0.28
+          : relVol >= 1.2
+          ? targetProfitPct * 0.30
+          : targetProfitPct * 0.34;
+        if (p50Mfe < minP50) {
+          return false;
+        }
+      }
+
+      // For high targets (>= 20%), also ensure calibrated upside or historical P80 isn't completely disconnected
       if (
-        p50Mfe !== null &&
-        p50Mfe !== undefined &&
-        Number.isFinite(p50Mfe) &&
-        p50Mfe < targetProfitPct * 0.22 &&
-        expInt < 0.32
+        targetProfitPct >= 20 &&
+        !strongHistoricalMfe &&
+        potMax < targetProfitPct * 0.68 &&
+        tp1 < targetProfitPct * 0.80 &&
+        calProj < targetProfitPct * 0.80
       ) {
         return false;
       }
@@ -355,37 +423,47 @@ export function passesTargetProfitMoveGate(
 
     // Filter out already-exhausted vertical blowoffs when hunting specifically for >= 8% forward big moves
     if (targetProfitPct >= 8 && ruleDir !== 'NO TRADE' && calExp < targetProfitPct * 0.65) {
-      const lastInd = ev.indicators?.[ev.indicators.length - 1];
       const safeAtr = ev.atr > 0 ? ev.atr : Math.max(ev.price * 0.015, 1e-6);
       const atrPct = (safeAtr / Math.max(ev.price, 1e-6)) * 100;
       const dist200Atr =
         lastInd?.emaSlow !== undefined ? (ev.price - lastInd.emaSlow) / safeAtr : null;
-      const roc10 = lastInd?.roc10 ?? 0;
-      const rsi = ev.rsi ?? 50;
-      const relVol = ev.relVol ?? 1;
       const isIntradayBar =
         ev.timeframe === '1m' || ev.timeframe === '5m' || ev.timeframe === '15m' || ev.timeframe === '30m';
       if (ruleDir === 'BUY') {
-        const freshBreakoutAllowance = relVol >= 1.3 && dist200Atr !== null && dist200Atr <= 5.0;
+        const confirmedVolumeLeader =
+          targetProfitPct >= 20 &&
+          relVol >= 1.6 &&
+          expInt >= 0.62 &&
+          (!hasEmpiricalMfe || p80Mfe >= targetProfitPct * 0.90) &&
+          rsi <= 82;
+        const freshBreakoutAllowance =
+          confirmedVolumeLeader ||
+          (relVol >= 1.15 && dist200Atr !== null && dist200Atr <= 6.0);
         const roc10Cap = Math.max(
-          freshBreakoutAllowance ? 19.0 : 15.0,
-          atrPct * (freshBreakoutAllowance ? 4.2 : 3.6)
+          confirmedVolumeLeader ? 32.0 : freshBreakoutAllowance ? 24.0 : 18.0,
+          atrPct * (confirmedVolumeLeader ? 5.6 : freshBreakoutAllowance ? 4.8 : 4.0)
         );
-        const maxDist200Atr = isIntradayBar ? 12.0 : 6.2;
-        const rsiDist200Atr = isIntradayBar ? 10.5 : 5.5;
+        const maxDist200Atr = isIntradayBar
+          ? confirmedVolumeLeader
+            ? 16.0
+            : 14.0
+          : confirmedVolumeLeader
+          ? 10.0
+          : 7.0;
+        const rsiDist200Atr = isIntradayBar ? 12.0 : confirmedVolumeLeader ? 8.5 : 6.5;
         if (
           (dist200Atr !== null &&
-            (dist200Atr > maxDist200Atr || (dist200Atr > rsiDist200Atr && rsi > 76))) ||
+            (dist200Atr > maxDist200Atr || (dist200Atr > rsiDist200Atr && rsi > 78))) ||
           roc10 > roc10Cap
         ) {
           return false;
         }
       } else if (ruleDir === 'SELL') {
-        const minDist200Atr = isIntradayBar ? -11.0 : -5.5;
+        const minDist200Atr = isIntradayBar ? -13.0 : -6.8;
         if (
-          (dist200Atr !== null && (dist200Atr < minDist200Atr || dist200Atr > 2.4)) ||
-          (rsi < 26 && relVol < 1.0 && dist200Atr !== null && dist200Atr < -2.0) ||
-          (roc10 > 4.5 && dist200Atr !== null && dist200Atr < -2.0)
+          (dist200Atr !== null && (dist200Atr < minDist200Atr || dist200Atr > 3.0)) ||
+          (rsi < 24 && relVol < 1.0 && dist200Atr !== null && dist200Atr < -2.4) ||
+          (roc10 > 5.5 && dist200Atr !== null && dist200Atr < -2.4)
         ) {
           return false;
         }

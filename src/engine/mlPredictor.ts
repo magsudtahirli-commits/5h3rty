@@ -593,9 +593,9 @@ function fitBinaryHead(X: Float64Array[], indices: number[], targets: number[], 
     }
   }
 
-  // Exact Newton/IRLS solver for recency-weighted L2 logistic regression
-  const l2Scaled = (absMode ? 1.85 : 1.55) * n;
-  const bPenalty = (absMode ? 0.5 : 0.35) * n;
+  // Proper L2 penalty scaled to unit-mean sample weights (Hessian ~ 0.25*n) so model learns real signal without collapsing to prior
+  const l2Scaled = (absMode ? 0.38 : 0.28) * n;
+  const bPenalty = (absMode ? 0.12 : 0.08) * n;
   const dim = FEATURE_COUNT + 1;
   const hess = new Float64Array(dim * dim);
   const grad = new Float64Array(dim);
@@ -830,9 +830,9 @@ function fitModels(X: Float64Array[], y: Int8Array, labelValid: Uint8Array, star
     }
   }
   return {
-    edgeModel: fitBinaryHead(X, all, edgeTargets, true, 160),
-    // Do not balance classes without correcting the resulting probabilities.
-    dirModel: fitBinaryHead(X, directional, dirTargets, false, 120),
+    edgeModel: fitBinaryHead(X, all, edgeTargets, true, 120),
+    // Faster directional half-life adapts promptly when regimes flip from bull to bear.
+    dirModel: fitBinaryHead(X, directional, dirTargets, false, 75),
   };
 }
 

@@ -195,15 +195,29 @@ export function computeScreenerRankScore(
         : 0
       : 0;
   const entryQualBonus = ev.falseSignalReport ? (ev.falseSignalReport.entryQualityScore - 70) * 0.25 : 0;
+  const bigMoveMfeBonus =
+    isBigMoveHunt && ev.probabilities
+      ? (ev.probabilities.p80HorizonMfePct ?? 0) * 0.65 +
+        (ev.probabilities.p50HorizonMfePct ?? 0) * 0.55 +
+        (ev.relVol >= 1.35 ? 10 : ev.relVol >= 1.15 ? 4 : -6) -
+        (ev.tp2Pct !== null &&
+        Number.isFinite(ev.tp2Pct) &&
+        (ev.probabilities.p80HorizonMfePct ?? 0) > 0 &&
+        ev.tp2Pct > (ev.probabilities.p80HorizonMfePct ?? 0) * 2.5
+          ? 8
+          : 0)
+      : 0;
   const calibratedEdgeBonus = ev.probabilities
-    ? (ev.probabilities.expectedMovePct ?? 0) * (isBigMoveHunt ? 1.8 : 1.15) +
+    ? (ev.probabilities.expectedMovePct ?? 0) * (isBigMoveHunt ? 1.5 : 1.15) +
       (isBigMoveHunt ? (ev.probabilities.potentialMaxMovePct ?? 0) * 0.55 : 0) +
+      bigMoveMfeBonus +
       ((ev.probabilities.probabilityOfTargetPct ?? 50) - 50) * 0.28 -
       (ev.probabilities.predictionMaePct ?? 0) * 1.25
     : 0;
+  const slPenaltyThreshold = isBigMoveHunt && targetProfitPct >= 15 ? 10 : 6;
   const slRiskPenalty =
-    ev.slPct !== null && Number.isFinite(ev.slPct) && ev.slPct > 6
-      ? Math.min(18, (ev.slPct - 6) * 1.5)
+    ev.slPct !== null && Number.isFinite(ev.slPct) && ev.slPct > slPenaltyThreshold
+      ? Math.min(18, (ev.slPct - slPenaltyThreshold) * (isBigMoveHunt ? 1.1 : 1.5))
       : 0;
   const frameworkBonus = ev.framework
     ? (isBull
