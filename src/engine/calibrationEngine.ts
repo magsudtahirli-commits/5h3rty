@@ -1151,13 +1151,14 @@ export function predictHorizonCalibratedMove(input: CalibratedMoveInput): Projec
   }
   const potentialMaxRaw = round(Math.max(potentialMaxVal, netExpected + 0.15), 2);
 
-  let boundedExpected =
+  // Expected move is a forecast for the selected horizon, not the TP1 order distance.
+  // TP1 is an execution target and must not silently cap the independent price forecast.
+  const boundedExpected =
     potentialMaxRaw > 0 ? Math.min(netExpected, potentialMaxRaw * 0.85) : netExpected;
-  if (tp1Pct !== null && Number.isFinite(tp1Pct) && tp1Pct > 0) {
-    boundedExpected = Math.min(boundedExpected, tp1Pct);
-  }
 
-  const expectedMovePct = direction === 'NO TRADE' ? 0 : round(Math.max(0.15, boundedExpected), 2);
+  // Do not manufacture a minimum move when the model's estimated edge is effectively zero.
+  const expectedMovePct =
+    direction === 'NO TRADE' ? 0 : round(Math.max(0, boundedExpected), 2);
   const downsideRiskPct =
     direction === 'NO TRADE'
       ? null

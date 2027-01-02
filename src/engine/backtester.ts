@@ -84,9 +84,9 @@ export function simulateLimitOrderTouch(
 }
 
 /** Minimum closed trades before an in-sample parameter set may be ranked at all. */
-const MIN_OPT_TRADES_IN_SAMPLE = 3;
+const MIN_OPT_TRADES_IN_SAMPLE = 20;
 /** Minimum out-of-sample trades before a tuned config may replace the baseline. */
-const MIN_OOS_TRADES_TO_ADOPT = 3;
+const MIN_OOS_TRADES_TO_ADOPT = 20;
 const Z_80 = 1.2816;
 
 /**

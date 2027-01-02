@@ -1561,6 +1561,9 @@ function runPredictiveBacktest(
       avgMaePct: 0,
       avgForecastErrorPct: 0,
       brierScore: null,
+      directionalAccuracyPct: 0,
+      directionalSamples: 0,
+      directionalCorrect: 0,
       calibrationBuckets: [],
       byCondition: [],
       byTimeframe: [],
@@ -1579,7 +1582,15 @@ function runPredictiveBacktest(
     }
   }
 
-  const step = Math.max(1, Math.floor((end - start) / 65));
+  // Keep evaluation windows non-overlapping where possible. This reduces
+  // dependence between adjacent observations and makes the sample count clearer.
+  const step = Math.max(horizonBars, Math.floor((end - start) / 100));
+  const latestIdx = candles.length - 1;
+  const latestPrice = Math.max(candles[latestIdx].close, 1e-8);
+  const latestAtrPct = Math.max(
+    0.05,
+    (series.atr14[latestIdx] / latestPrice) * 100
+  );
   let total = 0;
   let tp1Hits = 0;
   let tp2Hits = 0;
@@ -1593,7 +1604,10 @@ function runPredictiveBacktest(
   const mfes: number[] = [];
   const maes: number[] = [];
   const errors: number[] = [];
-  const preds: { p: number; y: number }[] = [];
+  // No probability is inferred from TP/SL distances. A Brier score is only
+  // reported when genuine out-of-sample probabilities are available.
+  let directionalSamples = 0;
+  let directionalCorrect = 0;
   const condMap = new Map<string, { n: number; h1: number; err: number }>();
 
   for (let i = start; i <= end; i += step) {
@@ -1608,10 +1622,18 @@ function runPredictiveBacktest(
         ? 'TRENDING'
         : 'RANGING';
 
-    const pTp1 = dir === 1 ? entry * (1 + tp1Pct / 100) : entry * (1 - tp1Pct / 100);
-    const pTp2 = dir === 1 ? entry * (1 + tp2Pct / 100) : entry * (1 - tp2Pct / 100);
-    const pTp3 = dir === 1 ? entry * (1 + tp3Pct / 100) : entry * (1 - tp3Pct / 100);
-    const pSl = dir === 1 ? entry * (1 - slPct / 100) : entry * (1 + slPct / 100);
+    // Preserve the current target distances as ATR multiples, then scale each
+    // historical setup using ATR known at that historical entry (no future ATR).
+    const sampleAtrPct = Math.max(0.05, (series.atr14[i] / Math.max(entry, 1e-8)) * 100);
+    const tp1SamplePct = clamp((tp1Pct / latestAtrPct) * sampleAtrPct, 0.2, 18);
+    const tp2SamplePct = clamp((tp2Pct / latestAtrPct) * sampleAtrPct, 0.3, 32);
+    const tp3SamplePct = clamp((tp3Pct / latestAtrPct) * sampleAtrPct, 0.4, 52);
+    const slSamplePct = clamp((slPct / latestAtrPct) * sampleAtrPct, 0.2, 15);
+
+    const pTp1 = dir === 1 ? entry * (1 + tp1SamplePct / 100) : entry * (1 - tp1SamplePct / 100);
+    const pTp2 = dir === 1 ? entry * (1 + tp2SamplePct / 100) : entry * (1 - tp2SamplePct / 100);
+    const pTp3 = dir === 1 ? entry * (1 + tp3SamplePct / 100) : entry * (1 - tp3SamplePct / 100);
+    const pSl = dir === 1 ? entry * (1 - slSamplePct / 100) : entry * (1 + slSamplePct / 100);
 
     let hit1 = false, hit2 = false, hit3 = false, hitSl = false, isAmb = false;
     let mfe = 0, mae = 0;
@@ -1668,39 +1690,31 @@ function runPredictiveBacktest(
       if (hit2) tp2Hits++;
       if (hit3) tp3Hits++;
       if (hitSl && !hit1) slFirst++;
-      const predProb = clamp(slPct / Math.max(slPct + tp1Pct, 0.2) * (cond === 'TRENDING' ? 1.15 : 0.92), 0.15, 0.85);
-      preds.push({ p: predProb, y: hit1 ? 1 : 0 });
+      // Directional outcome is evaluated separately from TP/SL outcome.
+      if (Math.abs(realizedPct) >= 0.05) {
+        directionalSamples++;
+        if (realizedPct > 0) directionalCorrect++;
+      }
     }
     mfes.push(mfe);
     maes.push(mae);
     errors.push(errPct);
 
-    const prevC = condMap.get(cond) || { n: 0, h1: 0, err: 0 };
-    prevC.n++;
-    if (hit1) prevC.h1++;
-    prevC.err += errPct;
-    condMap.set(cond, prevC);
+    // Exclude unresolved same-candle TP/SL cases from condition-level rates.
+    if (!isAmb) {
+      const prevC = condMap.get(cond) || { n: 0, h1: 0, err: 0 };
+      prevC.n++;
+      if (hit1) prevC.h1++;
+      prevC.err += errPct;
+      condMap.set(cond, prevC);
+    }
   }
 
   const nonAmb = Math.max(1, total - ambiguous);
-  const brier =
-    preds.length > 0 ? round2(mean(preds.map((pr) => (pr.p - pr.y) * (pr.p - pr.y)))) : null;
-
-  const bucketDefs = [
-    { label: '0–35%', lo: 0, hi: 0.35 },
-    { label: '35–55%', lo: 0.35, hi: 0.55 },
-    { label: '55–75%', lo: 0.55, hi: 0.75 },
-    { label: '75–100%', lo: 0.75, hi: 1.01 },
-  ];
-  const calibrationBuckets: PredictiveCalibrationBucket[] = bucketDefs.map((bd) => {
-    const items = preds.filter((pr) => pr.p >= bd.lo && pr.p < bd.hi);
-    return {
-      label: bd.label,
-      count: items.length,
-      predictedProbAvgPct: items.length > 0 ? round2(mean(items.map((x) => x.p)) * 100) : 0,
-      realizedHitRatePct: items.length > 0 ? round2(mean(items.map((x) => x.y)) * 100) : 0,
-    };
-  });
+  // This backtest does not replay the historical ML model's probability output.
+  // Returning null is more honest than manufacturing probabilities from target distances.
+  const brier: number | null = null;
+  const calibrationBuckets: PredictiveCalibrationBucket[] = [];
 
   const byCondition: PredictiveConditionAccuracy[] = Array.from(condMap.entries()).map(([condition, v]) => ({
     condition,
@@ -1725,6 +1739,12 @@ function runPredictiveBacktest(
     avgMaePct: round2(mean(maes)),
     avgForecastErrorPct: round2(mean(errors)),
     brierScore: brier,
+    directionalAccuracyPct:
+      directionalSamples > 0
+        ? round2((directionalCorrect / directionalSamples) * 100)
+        : 0,
+    directionalSamples,
+    directionalCorrect,
     calibrationBuckets,
     byCondition,
     byTimeframe: [],
@@ -2300,6 +2320,9 @@ export function buildPredictivePriceIntelligence(
         avgMaePct: 0,
         avgForecastErrorPct: 0,
         brierScore: null,
+        directionalAccuracyPct: 0,
+        directionalSamples: 0,
+        directionalCorrect: 0,
         calibrationBuckets: [],
         byCondition: [],
         byTimeframe: [],

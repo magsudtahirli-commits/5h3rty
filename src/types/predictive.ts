@@ -253,6 +253,10 @@ export interface PredictiveBacktestSummary {
   avgMaePct: number;
   avgForecastErrorPct: number;
   brierScore: number | null;
+  /** Directional accuracy of the historical technical-bias rule, not ML accuracy. */
+  directionalAccuracyPct: number;
+  directionalSamples: number;
+  directionalCorrect: number;
   calibrationBuckets: PredictiveCalibrationBucket[];
   byCondition: PredictiveConditionAccuracy[];
   byTimeframe: {

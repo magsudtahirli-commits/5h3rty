@@ -6279,14 +6279,14 @@ function runEvaluationPipeline(
         ? 0.90 * calibratedAbsMove + 0.10 * cappedStructAbs
         : 0.95 * calibratedAbsMove + 0.05 * cappedStructAbs;
 
-    if (activePlan.tpPct !== null && Number.isFinite(activePlan.tpPct) && activePlan.tpPct > 0) {
-      unifiedAbs = Math.min(unifiedAbs, activePlan.tpPct);
-    }
+    // TP1/TP2 are trade-management levels, not ceilings for the forecast.
+    // Keep the forecast bounded by the independently estimated empirical horizon envelope.
     if (potMax > 0) {
       unifiedAbs = Math.min(unifiedAbs, potMax);
     }
 
-    const unifiedMovePct = Number(Math.max(0.10, unifiedAbs).toFixed(2));
+    // Avoid displaying an artificial 0.10% move when the model predicts effectively no movement.
+    const unifiedMovePct = Number(Math.max(0, unifiedAbs).toFixed(2));
     const dirSign = reconciledDirection === 'BUY' ? 1 : -1;
     probabilities.expectedMovePct = unifiedMovePct;
     probabilities.projectedPricePct = Number((dirSign * unifiedMovePct).toFixed(2));

@@ -216,6 +216,31 @@ test('2. Calibrated projected move separates expectedMovePct < potentialMaxMoveP
     avgDailyDollarVolume: 250_000_000,
   });
 
+  // Regression: TP1 is an execution level and must not cap the independent horizon forecast.
+  const sameForecastWithTightTp = predictHorizonCalibratedMove({
+    candles,
+    endIdx: candles.length - 1,
+    price: candles[candles.length - 1].close,
+    atr: 1.5,
+    timeframe: '1d',
+    market: 'stocks',
+    holdDays: 2,
+    efficiencyRatio: 0.65,
+    relVol: 1.3,
+    weightedCompositeScore: 0.55,
+    direction: 'BUY',
+    convictionProbPct: 72,
+    tp1Pct: 0.5,
+    tp2Pct: 1.0,
+    slPct: 0.3,
+    avgDailyDollarVolume: 250_000_000,
+  });
+  assert.equal(
+    sameForecastWithTightTp.expectedMovePct,
+    breakdown1d.expectedMovePct,
+    'Changing TP/SL execution distances must not change the horizon price forecast'
+  );
+
   const breakdown14d = predictHorizonCalibratedMove({
     candles,
     endIdx: candles.length - 1,
