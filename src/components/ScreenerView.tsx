@@ -381,7 +381,7 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
               asOf: ttPayload.asOf,
               asOfTimezone: ttPayload.asOfTimezone,
               startOffset,
-              chunkMs: 20000,
+              chunkMs: 45000,
               omitDoneRows: true,
               maxPrice: isFinite(filterOptions.maxPrice) ? filterOptions.maxPrice : null,
             }),

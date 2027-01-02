@@ -33,6 +33,18 @@ import {
 } from './timeTravel';
 import { fetchMarketBenchmarkData, MarketBenchmarkData } from './marketContext';
 
+const SCREENER_ROW_CACHE_TTL_MS = 8 * 60 * 1000;
+const MAX_SCREENER_ROW_CACHE = 24000;
+const screenerRowCache = new Map<string, { ts: number; row: ScreenerRow | null }>();
+
+function setScreenerRowCache(key: string, row: ScreenerRow | null, ts: number): void {
+  if (screenerRowCache.size >= MAX_SCREENER_ROW_CACHE) {
+    const oldest = screenerRowCache.keys().next().value;
+    if (oldest !== undefined) screenerRowCache.delete(oldest);
+  }
+  screenerRowCache.set(key, { ts, row });
+}
+
 export const SIGNAL_CHOICES_MAP: Record<string, { label: string; calls: Set<SignalType> }> = {
   '1': {
     label: 'STRONG BUY only',
@@ -498,9 +510,9 @@ export async function runMarketScreener(
   let benchmarkResolved: MarketBenchmarkData | null = markets.includes('stocks') ? null : {};
 
   // High-throughput sliding worker pool across query1/query2 hosts with non-blocking spark pre-probing
-  const CONCURRENCY = Math.min(160, Math.max(1, remainingCount));
+  const CONCURRENCY = Math.min(220, Math.max(1, remainingCount));
   const useSparkPreProbe = asOfMs == null && remainingCount >= 20;
-  const SPARK_BLOCK_SIZE = 320;
+  const SPARK_BLOCK_SIZE = 400;
   const blockProbeMap = new Map<number, Promise<void>>();
   const ensureBlockProbed = (blockIdx: number): Promise<void> => {
     if (!useSparkPreProbe) return Promise.resolve();
@@ -528,11 +540,11 @@ export async function runMarketScreener(
     }
     const p =
       probeSyms.length > 0
-        ? probeYahooSparkBatch(probeSyms, { externalSignal: abortSignal, timeoutMs: 1800 })
+        ? probeYahooSparkBatch(probeSyms, { externalSignal: abortSignal, timeoutMs: 2200 })
         : Promise.resolve();
     blockProbeMap.set(blockIdx, p);
     // Clean old block handles so memory stays O(1)
-    if (blockIdx >= 4) blockProbeMap.delete(blockIdx - 4);
+    if (blockIdx >= 5) blockProbeMap.delete(blockIdx - 5);
     return p;
   };
 
@@ -551,6 +563,23 @@ export async function runMarketScreener(
     }
   };
 
+  const wantedCallsArr = Array.from(wantedCalls);
+  let workerPoolMod: {
+    evaluateCandidateInWorker: (payload: any) => Promise<ScreenerRow | null> | null;
+    getScreenerBenchmarkId: (ctx?: MarketBenchmarkData) => number;
+  } | null = null;
+  if (typeof process !== 'undefined' && process.versions?.node && remainingCount >= 4) {
+    try {
+      const poolSpec = './screenerWorkerPool.ts';
+      workerPoolMod = await import(/* @vite-ignore */ poolSpec);
+    } catch {
+      workerPoolMod = null;
+    }
+  }
+  const volRatingsKey = Array.isArray(volatilityRatings) ? volatilityRatings.join(',') : '';
+  const baseFilterCacheKey = `${timeframe}|${tradeStyle}|${signalChoice}|${minConfidence}|${minWinRate}|${minAbsScore}|${targetProfitPct}|${maxRiskPct}|${holdDays}|${asOfMs ?? ''}|${volRatingsKey}|${minVolatility ?? ''}|${maxVolatility ?? ''}`;
+  const nowScanTs = Date.now();
+
   const evaluateCandidate = async (
     item: StockUniverseItem,
     candidateIndex: number
@@ -563,12 +592,15 @@ export async function runMarketScreener(
       if (useSparkPreProbe && peeked === 'miss') {
         const blockIdx = Math.floor((candidateIndex - initialOffset) / SPARK_BLOCK_SIZE);
         const blockProbe = ensureBlockProbed(blockIdx);
-        // Overlap-prefetch the next two blocks in the background while workers analyze the current block
+        // Overlap-prefetch the next three blocks in the background while workers analyze the current block
         if (initialOffset + (blockIdx + 1) * SPARK_BLOCK_SIZE < selectedCandidates.length) {
           void ensureBlockProbed(blockIdx + 1);
         }
         if (initialOffset + (blockIdx + 2) * SPARK_BLOCK_SIZE < selectedCandidates.length) {
           void ensureBlockProbed(blockIdx + 2);
+        }
+        if (initialOffset + (blockIdx + 3) * SPARK_BLOCK_SIZE < selectedCandidates.length) {
+          void ensureBlockProbed(blockIdx + 3);
         }
         const alreadyKnownPrice = !priceFilterEnabled && item.Price !== undefined && item.Price > 0;
         if (!alreadyKnownPrice) {
@@ -587,8 +619,8 @@ export async function runMarketScreener(
       const fullCandles = wasSync
         ? peeked
         : await fetchWithHardCap(
-            getMarketCandlesStrict(symbol, market, timeframe, minBars, abortSignal, 2200, { asOfMs }),
-            2500,
+            getMarketCandlesStrict(symbol, market, timeframe, minBars, abortSignal, 3500, { asOfMs }),
+            4000,
             null
           );
       if (!fullCandles || fullCandles.length < minBars - 1) return { row: null, wasSync };
@@ -617,7 +649,8 @@ export async function runMarketScreener(
       }
 
       // Fast pre-indicator price & volume guards (zero allocation)
-      const lastClose = candles[candles.length - 1].close;
+      const lastBar = candles[candles.length - 1];
+      const lastClose = lastBar.close;
       if (priceFilterEnabled && (lastClose < minPrice || lastClose > maxPrice)) {
         return { row: null, wasSync };
       }
@@ -638,6 +671,52 @@ export async function runMarketScreener(
         benchmarkResolved = await benchmarkPromise;
       }
       const benchmarkContext = benchmarkResolved;
+
+      const spyLast = benchmarkContext.spyCandles?.[benchmarkContext.spyCandles.length - 1];
+      const vixLast = benchmarkContext.vixCandles?.[benchmarkContext.vixCandles.length - 1];
+      const benchKey =
+        market === 'stocks'
+          ? `${benchmarkContext.spyCandles?.length ?? 0}:${spyLast?.time ?? 0}:${spyLast?.close ?? 0}:${benchmarkContext.vixCandles?.length ?? 0}:${vixLast?.time ?? 0}:${vixLast?.close ?? 0}`
+          : '';
+      const rowCacheKey = `${symbol}|${market}|${candles.length}|${lastBar.time}|${lastBar.close}|${lastBar.volume}|${benchKey}|${baseFilterCacheKey}`;
+      const cachedRowEntry = screenerRowCache.get(rowCacheKey);
+      if (cachedRowEntry && nowScanTs - cachedRowEntry.ts < SCREENER_ROW_CACHE_TTL_MS) {
+        return { row: cachedRowEntry.row, wasSync: true };
+      }
+
+      if (workerPoolMod) {
+        const workerPromise = workerPoolMod.evaluateCandidateInWorker({
+          candles,
+          fullCandles: asOfMs != null ? fullCandles : undefined,
+          item: {
+            Symbol: item.Symbol,
+            Name: item.Name,
+            Sector: item.Sector,
+            Industry: item.Industry,
+          },
+          market,
+          timeframe,
+          tradeStyle,
+          signalChoice,
+          wantedCallsArr,
+          minConfidence,
+          minWinRate,
+          minAbsScore,
+          targetProfitPct,
+          maxRiskPct,
+          holdDays,
+          asOfMs,
+          volatilityRatings,
+          minVolatility,
+          maxVolatility,
+          benchmarkContext: market === 'stocks' ? benchmarkContext : undefined,
+        });
+        if (workerPromise) {
+          const workerRow = await workerPromise;
+          setScreenerRowCache(rowCacheKey, workerRow, nowScanTs);
+          return { row: workerRow, wasSync: false };
+        }
+      }
 
       const ev: EvaluationResult | null = evaluateForScreener(
         candles,
@@ -660,9 +739,13 @@ export async function runMarketScreener(
           holdDays,
         }
       );
-      if (!ev) return { row: null, wasSync };
+      if (!ev) {
+        setScreenerRowCache(rowCacheKey, null, nowScanTs);
+        return { row: null, wasSync };
+      }
 
       if (!wantedCalls.has(ev.signal)) {
+        setScreenerRowCache(rowCacheKey, null, nowScanTs);
         return { row: null, wasSync };
       }
 
@@ -676,11 +759,13 @@ export async function runMarketScreener(
           maxRiskPct,
         })
       ) {
+        setScreenerRowCache(rowCacheKey, null, nowScanTs);
         return { row: null, wasSync };
       }
 
       const volRating = ev.volatilityRating ?? 5;
       if (!matchesVolatilityFilter(volRating, { volatilityRatings, minVolatility, maxVolatility }, allowedVolSet)) {
+        setScreenerRowCache(rowCacheKey, null, nowScanTs);
         return { row: null, wasSync };
       }
 
@@ -689,15 +774,17 @@ export async function runMarketScreener(
           ? computeForwardOutcome(fullCandles, asOfMs, ev.price, holdDays, ev.signal, timeframe, market)
           : null;
 
+      const builtRow = buildScreenerRow(
+        ev,
+        item,
+        signalChoice,
+        { minWinRate, minAbsScore },
+        asOfMs != null ? { asOfMs, forwardOutcome } : undefined,
+        targetProfitPct
+      );
+      setScreenerRowCache(rowCacheKey, builtRow, nowScanTs);
       return {
-        row: buildScreenerRow(
-          ev,
-          item,
-          signalChoice,
-          { minWinRate, minAbsScore },
-          asOfMs != null ? { asOfMs, forwardOutcome } : undefined,
-          targetProfitPct
-        ),
+        row: builtRow,
         wasSync,
       };
     } catch {
@@ -719,13 +806,13 @@ export async function runMarketScreener(
         pendingBatchRows.push(row);
       }
 
-      if (pendingBatchRows.length >= 4 || completed % 24 === 0 || Date.now() - lastEmitAt >= 90) {
+      if (pendingBatchRows.length >= 12 || completed % 64 === 0 || Date.now() - lastEmitAt >= 180) {
         flushProgress(false);
       }
 
       if (!wasSync) {
         cpuBurstStart = Date.now();
-      } else if (Date.now() - cpuBurstStart >= 12) {
+      } else if (Date.now() - cpuBurstStart >= 6) {
         await new Promise<void>((r) => setImmediate(r));
         cpuBurstStart = Date.now();
       }

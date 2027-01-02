@@ -15,7 +15,7 @@ import {
 } from '../types/market';
 import { getRoundTripTransactionCostPct } from './falseSignalFilter';
 import { buildConfidenceCalibrationReport, CalibrationObservation } from './calibrationEngine';
-import { compute52wAndMomentumAt } from './marketContext';
+import { compute52wAndMomentumAt, compute52wAndMomentumSeries } from './marketContext';
 
 /**
  * These are engineered feature groups, not mathematically orthogonal features.
@@ -371,7 +371,9 @@ function writeModelFeaturesAt(
   market: MarketType,
   candles: OHLCV[] | undefined,
   enable52wAndMomentum12_1: boolean,
-  precomputedCostPct: number
+  precomputedCostPct: number,
+  d52Series?: (number | undefined)[],
+  m12Series?: (number | undefined)[]
 ): void {
   const r = rows[i];
   const prev = i > 0 ? rows[i - 1] : r;
@@ -437,10 +439,21 @@ function writeModelFeaturesAt(
   const f9 = tanhClamp(tanhClamp(f0 * 0.4 + f2 * 0.35 + f4 * 0.25) * edgeRatio * 1.3);
   let f10 = 0;
   let f11 = 0;
-  if (enable52wAndMomentum12_1) {
+  if (enable52wAndMomentum12_1 && i >= 251) {
     const hasInline = r.distanceFrom52wHigh !== undefined || r.momentum12_1 !== undefined;
-    const d52 = hasInline ? r.distanceFrom52wHigh : candles ? compute52wAndMomentumAt(candles, i).distanceFrom52wHigh : undefined;
-    const m12 = hasInline ? r.momentum12_1 : candles ? compute52wAndMomentumAt(candles, i).momentum12_1 : undefined;
+    let d52: number | undefined;
+    let m12: number | undefined;
+    if (hasInline) {
+      d52 = r.distanceFrom52wHigh;
+      m12 = r.momentum12_1;
+    } else if (d52Series && m12Series) {
+      d52 = d52Series[i];
+      m12 = m12Series[i];
+    } else if (candles) {
+      const snap52 = compute52wAndMomentumAt(candles, i);
+      d52 = snap52.distanceFrom52wHigh;
+      m12 = snap52.momentum12_1;
+    }
     if (d52 !== undefined && Number.isFinite(d52)) f10 = tanhClamp((d52 + 0.15) * 6.0);
     if (m12 !== undefined && Number.isFinite(m12)) f11 = tanhClamp(m12 * 3.0);
   }
@@ -486,9 +499,39 @@ function buildCausalSnapshotMatrix(
   const baseCostPct = Math.max(0, finiteOr(getRoundTripTransactionCostPct(market), 0));
   const costFraction = baseCostPct / 100;
 
+  let d52Series: (number | undefined)[] | undefined;
+  let m12Series: (number | undefined)[] | undefined;
+  if (enable52wAndMomentum12_1 && n > 251) {
+    let missingInline = false;
+    for (let i = 251; i < n; i++) {
+      const r = rows[i];
+      if (r.distanceFrom52wHigh === undefined && r.momentum12_1 === undefined) {
+        missingInline = true;
+        break;
+      }
+    }
+    if (missingInline) {
+      const s = compute52wAndMomentumSeries(candles);
+      d52Series = s.distanceFrom52wHigh;
+      m12Series = s.momentum12_1;
+    }
+  }
+
   for (let i = 0; i < n; i++) {
     const base = i * FEATURE_COUNT;
-    writeModelFeaturesAt(xFlat, base, i, rows, hasRealVolume, market, candles, enable52wAndMomentum12_1, baseCostPct);
+    writeModelFeaturesAt(
+      xFlat,
+      base,
+      i,
+      rows,
+      hasRealVolume,
+      market,
+      candles,
+      enable52wAndMomentum12_1,
+      baseCostPct,
+      d52Series,
+      m12Series
+    );
     X[i] = xFlat.subarray(base, base + FEATURE_COUNT);
     if (i + hBars >= n) continue; // incomplete labels must not be used for training
     const row = rows[i];
@@ -554,13 +597,47 @@ interface BinaryHead {
 }
 interface Models { dirModel: BinaryHead; edgeModel: BinaryHead }
 
+// Reusable module-level scratch buffers for fitBinaryHead & fitModels (zero per-stock GC churn)
+const _FIT_DIM = FEATURE_COUNT + 1;
+const _fitHess = new Float64Array(_FIT_DIM * _FIT_DIM);
+const _fitGrad = new Float64Array(_FIT_DIM);
+const _fitAug = new Float64Array(_FIT_DIM * (_FIT_DIM + 1));
+const _fitStep = new Float64Array(_FIT_DIM);
+const _fitGBins = new Float64Array(FEATURE_COUNT * 6);
+const _fitHBins = new Float64Array(FEATURE_COUNT * 6);
+const _fitCBins = new Int32Array(FEATURE_COUNT * 6);
+let _fitCap = 0;
+let _fitWeights = new Float64Array(0);
+let _fitFeatFlat = new Float64Array(0);
+let _fitScores = new Float64Array(0);
+let _fitBinOfFlat = new Uint8Array(0);
+let _fitGradients = new Float64Array(0);
+let _fitHessians = new Float64Array(0);
+const _fitAllIdx: number[] = [];
+const _fitEdgeTargets: number[] = [];
+const _fitDirIdx: number[] = [];
+const _fitDirTargets: number[] = [];
+
+function ensureFitScratch(n: number): void {
+  if (n <= _fitCap) return;
+  const nextCap = Math.max(n, _fitCap === 0 ? 512 : _fitCap * 2);
+  _fitCap = nextCap;
+  _fitWeights = new Float64Array(nextCap);
+  _fitFeatFlat = new Float64Array(nextCap * FEATURE_COUNT);
+  _fitScores = new Float64Array(nextCap);
+  _fitBinOfFlat = new Uint8Array(nextCap * FEATURE_COUNT);
+  _fitGradients = new Float64Array(nextCap);
+  _fitHessians = new Float64Array(nextCap);
+}
+
 /** Recency-weighted logistic regression plus a separately trained stump model. */
 function fitBinaryHead(X: Float64Array[], indices: number[], targets: number[], absMode: boolean, halfLife: number): BinaryHead {
   const n = indices.length;
   const w = new Float64Array(FEATURE_COUNT);
   const stumps: Stump[] = [];
   if (n === 0) return { w, b: 0, prior: 0.5, stumps };
-  const weights = new Float64Array(n);
+  ensureFitScratch(n);
+  const weights = _fitWeights;
   const latest = indices[n - 1];
   let totalWeight = 0;
   let positiveWeight = 0;
@@ -579,7 +656,7 @@ function fitBinaryHead(X: Float64Array[], indices: number[], targets: number[], 
   for (let k = 0; k < n; k++) weights[k] *= norm;
 
   // Flatten selected feature rows into contiguous Float64Array with absMode pre-applied
-  const featFlat = new Float64Array(n * FEATURE_COUNT);
+  const featFlat = _fitFeatFlat;
   for (let k = 0; k < n; k++) {
     const x = X[indices[k]];
     const base = k * FEATURE_COUNT;
@@ -593,57 +670,100 @@ function fitBinaryHead(X: Float64Array[], indices: number[], targets: number[], 
     }
   }
 
-  // Proper L2 penalty scaled to unit-mean sample weights (Hessian ~ 0.25*n) so model learns real signal without collapsing to prior
-  const l2Scaled = (absMode ? 0.38 : 0.28) * n;
-  const bPenalty = (absMode ? 0.12 : 0.08) * n;
-  const dim = FEATURE_COUNT + 1;
-  const hess = new Float64Array(dim * dim);
-  const grad = new Float64Array(dim);
-  const aug = new Float64Array(dim * (dim + 1));
-  const step = new Float64Array(dim);
+  // Strong L2 penalty scaled for overlapping forward-horizon labels (N_eff << n) to prevent memorizing recent swings
+  const l2Scaled = (absMode ? 0.85 : 0.78) * n;
+  const bPenalty = (absMode ? 0.16 : 0.14) * n;
+  const dim = _FIT_DIM;
+  const hess = _fitHess;
+  const grad = _fitGrad;
+  const aug = _fitAug;
+  const step = _fitStep;
 
   for (let iter = 0; iter < 8; iter++) {
     hess.fill(0);
     grad.fill(0);
     for (let k = 0, base = 0; k < n; k++, base += FEATURE_COUNT) {
+      const x0 = featFlat[base];
+      const x1 = featFlat[base + 1];
+      const x2 = featFlat[base + 2];
+      const x3 = featFlat[base + 3];
+      const x4 = featFlat[base + 4];
+      const x5 = featFlat[base + 5];
+      const x6 = featFlat[base + 6];
+      const x7 = featFlat[base + 7];
+      const x8 = featFlat[base + 8];
+      const x9 = featFlat[base + 9];
+      const x10 = featFlat[base + 10];
+      const x11 = featFlat[base + 11];
       const z =
         b +
-        w[0] * featFlat[base] +
-        w[1] * featFlat[base + 1] +
-        w[2] * featFlat[base + 2] +
-        w[3] * featFlat[base + 3] +
-        w[4] * featFlat[base + 4] +
-        w[5] * featFlat[base + 5] +
-        w[6] * featFlat[base + 6] +
-        w[7] * featFlat[base + 7] +
-        w[8] * featFlat[base + 8] +
-        w[9] * featFlat[base + 9] +
-        w[10] * featFlat[base + 10] +
-        w[11] * featFlat[base + 11];
+        w[0] * x0 + w[1] * x1 + w[2] * x2 + w[3] * x3 +
+        w[4] * x4 + w[5] * x5 + w[6] * x6 + w[7] * x7 +
+        w[8] * x8 + w[9] * x9 + w[10] * x10 + w[11] * x11;
       const clampedZ = z > 20 ? 20 : z < -20 ? -20 : z;
       const sig = 1 / (1 + Math.exp(-clampedZ));
       const wt = weights[k];
       const gErr = (sig - targets[k]) * wt;
       const hVal = Math.max(1e-4, sig * (1 - sig)) * wt;
       grad[0] += gErr;
+      grad[1] += gErr * x0; grad[2] += gErr * x1; grad[3] += gErr * x2; grad[4] += gErr * x3;
+      grad[5] += gErr * x4; grad[6] += gErr * x5; grad[7] += gErr * x6; grad[8] += gErr * x7;
+      grad[9] += gErr * x8; grad[10] += gErr * x9; grad[11] += gErr * x10; grad[12] += gErr * x11;
       hess[0] += hVal;
-      for (let f = 0; f < FEATURE_COUNT; f++) {
-        const xf = featFlat[base + f];
-        const f1 = f + 1;
-        grad[f1] += gErr * xf;
-        const hxf = hVal * xf;
-        hess[f1] += hxf;
-        hess[f1 * dim] += hxf;
-        const rowOff = f1 * dim;
-        for (let f2 = f; f2 < FEATURE_COUNT; f2++) {
-          hess[rowOff + f2 + 1] += hxf * featFlat[base + f2];
-        }
-      }
+      let hx = hVal * x0;
+      hess[1] += hx;
+      hess[14] += hx * x0; hess[15] += hx * x1; hess[16] += hx * x2; hess[17] += hx * x3;
+      hess[18] += hx * x4; hess[19] += hx * x5; hess[20] += hx * x6; hess[21] += hx * x7;
+      hess[22] += hx * x8; hess[23] += hx * x9; hess[24] += hx * x10; hess[25] += hx * x11;
+      hx = hVal * x1;
+      hess[2] += hx;
+      hess[28] += hx * x1; hess[29] += hx * x2; hess[30] += hx * x3; hess[31] += hx * x4;
+      hess[32] += hx * x5; hess[33] += hx * x6; hess[34] += hx * x7; hess[35] += hx * x8;
+      hess[36] += hx * x9; hess[37] += hx * x10; hess[38] += hx * x11;
+      hx = hVal * x2;
+      hess[3] += hx;
+      hess[42] += hx * x2; hess[43] += hx * x3; hess[44] += hx * x4; hess[45] += hx * x5;
+      hess[46] += hx * x6; hess[47] += hx * x7; hess[48] += hx * x8; hess[49] += hx * x9;
+      hess[50] += hx * x10; hess[51] += hx * x11;
+      hx = hVal * x3;
+      hess[4] += hx;
+      hess[56] += hx * x3; hess[57] += hx * x4; hess[58] += hx * x5; hess[59] += hx * x6;
+      hess[60] += hx * x7; hess[61] += hx * x8; hess[62] += hx * x9; hess[63] += hx * x10;
+      hess[64] += hx * x11;
+      hx = hVal * x4;
+      hess[5] += hx;
+      hess[70] += hx * x4; hess[71] += hx * x5; hess[72] += hx * x6; hess[73] += hx * x7;
+      hess[74] += hx * x8; hess[75] += hx * x9; hess[76] += hx * x10; hess[77] += hx * x11;
+      hx = hVal * x5;
+      hess[6] += hx;
+      hess[84] += hx * x5; hess[85] += hx * x6; hess[86] += hx * x7; hess[87] += hx * x8;
+      hess[88] += hx * x9; hess[89] += hx * x10; hess[90] += hx * x11;
+      hx = hVal * x6;
+      hess[7] += hx;
+      hess[98] += hx * x6; hess[99] += hx * x7; hess[100] += hx * x8; hess[101] += hx * x9;
+      hess[102] += hx * x10; hess[103] += hx * x11;
+      hx = hVal * x7;
+      hess[8] += hx;
+      hess[112] += hx * x7; hess[113] += hx * x8; hess[114] += hx * x9; hess[115] += hx * x10;
+      hess[116] += hx * x11;
+      hx = hVal * x8;
+      hess[9] += hx;
+      hess[126] += hx * x8; hess[127] += hx * x9; hess[128] += hx * x10; hess[129] += hx * x11;
+      hx = hVal * x9;
+      hess[10] += hx;
+      hess[140] += hx * x9; hess[141] += hx * x10; hess[142] += hx * x11;
+      hx = hVal * x10;
+      hess[11] += hx;
+      hess[154] += hx * x10; hess[155] += hx * x11;
+      hx = hVal * x11;
+      hess[12] += hx;
+      hess[168] += hx * x11;
     }
     hess[0] += bPenalty;
     grad[0] += bPenalty * (b - bInit);
     for (let f = 0; f < FEATURE_COUNT; f++) {
       const f1 = f + 1;
+      hess[f1 * dim] = hess[f1];
       hess[f1 * dim + f1] += l2Scaled;
       grad[f1] += l2Scaled * w[f];
       for (let f2 = f + 1; f2 < FEATURE_COUNT; f2++) {
@@ -706,11 +826,11 @@ function fitBinaryHead(X: Float64Array[], indices: number[], targets: number[], 
 
   // Standalone boosted stump model using single-pass 6-bin histogram over THRESHOLDS = [-0.55, -0.25, 0, 0.25, 0.55]
   if (n >= 24) {
-    const scores = new Float64Array(n);
-    scores.fill(bInit);
-    const lambda = 28;
-    const minChild = Math.max(10, Math.floor(n * 0.14));
-    const binOfFlat = new Uint8Array(n * FEATURE_COUNT);
+    const scores = _fitScores;
+    scores.fill(bInit, 0, n);
+    const lambda = 65;
+    const minChild = Math.max(14, Math.floor(n * 0.18));
+    const binOfFlat = _fitBinOfFlat;
     for (let k = 0, base = 0; k < n; k++, base += FEATURE_COUNT) {
       for (let f = 0; f < FEATURE_COUNT; f++) {
         const v = featFlat[base + f];
@@ -718,11 +838,11 @@ function fitBinaryHead(X: Float64Array[], indices: number[], targets: number[], 
           v < -0.55 ? 0 : v < -0.25 ? 1 : v < 0 ? 2 : v < 0.25 ? 3 : v < 0.55 ? 4 : 5;
       }
     }
-    const gradients = new Float64Array(n);
-    const hessians = new Float64Array(n);
-    const gBins = new Float64Array(FEATURE_COUNT * 6);
-    const hBins = new Float64Array(FEATURE_COUNT * 6);
-    const cBins = new Int32Array(FEATURE_COUNT * 6);
+    const gradients = _fitGradients;
+    const hessians = _fitHessians;
+    const gBins = _fitGBins;
+    const hBins = _fitHBins;
+    const cBins = _fitCBins;
 
     for (let round = 0; round < 2; round++) {
       let totalG = 0;
@@ -771,7 +891,7 @@ function fitBinaryHead(X: Float64Array[], indices: number[], targets: number[], 
       }
 
       const rootGain = (totalG * totalG) / (totalH + lambda);
-      let bestGain = 0.62;
+      let bestGain = 1.15;
       let best: Stump | null = null;
       for (let f = 0; f < FEATURE_COUNT; f++) {
         const fBase = f * 6;
@@ -816,23 +936,23 @@ function fitBinaryHead(X: Float64Array[], indices: number[], targets: number[], 
 }
 
 function fitModels(X: Float64Array[], y: Int8Array, labelValid: Uint8Array, start: number, end: number): Models {
-  const all: number[] = [];
-  const edgeTargets: number[] = [];
-  const directional: number[] = [];
-  const dirTargets: number[] = [];
+  _fitAllIdx.length = 0;
+  _fitEdgeTargets.length = 0;
+  _fitDirIdx.length = 0;
+  _fitDirTargets.length = 0;
   for (let i = start; i <= end; i++) {
     if (!labelValid[i]) continue;
-    all.push(i);
-    edgeTargets.push(y[i] === 0 ? 0 : 1);
+    _fitAllIdx.push(i);
+    _fitEdgeTargets.push(y[i] === 0 ? 0 : 1);
     if (y[i] !== 0) {
-      directional.push(i);
-      dirTargets.push(y[i] === 1 ? 1 : 0);
+      _fitDirIdx.push(i);
+      _fitDirTargets.push(y[i] === 1 ? 1 : 0);
     }
   }
   return {
-    edgeModel: fitBinaryHead(X, all, edgeTargets, true, 120),
-    // Faster directional half-life adapts promptly when regimes flip from bull to bear.
-    dirModel: fitBinaryHead(X, directional, dirTargets, false, 75),
+    edgeModel: fitBinaryHead(X, _fitAllIdx, _fitEdgeTargets, true, 180),
+    // Longer directional half-life reduces overfitting to the last 10-bar overlapping swing.
+    dirModel: fitBinaryHead(X, _fitDirIdx, _fitDirTargets, false, 160),
   };
 }
 
@@ -879,7 +999,7 @@ function predictHead(head: BinaryHead, x: Float64Array, absMode: boolean): numbe
     const value = absMode ? (raw < 0 ? -raw : raw) : raw;
     stumpLogit += value >= stump.thresh ? stump.aboveWeight : stump.belowWeight;
   }
-  return 0.70 * logistic + 0.30 * sigmoid(stumpLogit);
+  return 0.85 * logistic + 0.15 * sigmoid(stumpLogit);
 }
 
 function predictModels(models: Models, x: Float64Array):
@@ -1167,7 +1287,8 @@ export function runWalkForwardMLPredictor(
   if (oosTotal === 0 || oosDirTotal === 0 || isDirTotal === 0) return fallback();
 
   const fullModels = fitModels(X, y, labelValid, validFrom, trainMaxIdx);
-  const useHighConv = oosHighTotal >= 12 && isHighTotal >= 12;
+  // Require a meaningful high-conviction sample before letting it replace full OOS accuracy.
+  const useHighConv = oosHighTotal >= 40 && isHighTotal >= 40;
   const oosAccuracy = Number((100 * (useHighConv ? oosHighCorrect / oosHighTotal : oosDirCorrect / oosDirTotal)).toFixed(1));
   const inSampleAccuracy = Number((100 * (useHighConv ? isHighCorrect / isHighTotal : isDirCorrect / isDirTotal)).toFixed(1));
   const overfittingGap = Number((inSampleAccuracy - oosAccuracy).toFixed(1));
@@ -1175,16 +1296,21 @@ export function runWalkForwardMLPredictor(
   const brierScore = Number((oosBrierSum / oosTotal).toFixed(3));
 
   const rawPred = predictModels(fullModels, currentModelFeatures);
-  const rawCondPct = clamp(Math.max(rawPred.pBullCond, 1 - rawPred.pBullCond) * 100, 50, 98);
+  // Empirical-Bayes shrinkage when OOS edge is weak or Brier fails to beat the 3-class uniform baseline (0.222).
+  const brierSkillWeak = brierScore > 0.222;
+  const dirShrink = brierSkillWeak || oosAccuracy < 52 ? 0.20 : brierScore > 0.215 || oosAccuracy < 55 ? 0.50 : 0.80;
+  const shrunkBullCond = 0.5 + (rawPred.pBullCond - 0.5) * dirShrink;
+  const rawActiveEdge = rawPred.pBuy + rawPred.pSell;
+  const rawCondPct = clamp(Math.max(shrunkBullCond, 1 - shrunkBullCond) * 100, 50, 98);
   const calibration = buildConfidenceCalibrationReport(rawCondPct, oosObservations, endIdx);
 
   // Calibrate directional probability via Beta shrinkage toward empirical OOS bucket hit rate when >=12 OOS obs exist
-  let pBuyCal = rawPred.pBuy;
-  let pSellCal = rawPred.pSell;
+  let pBuyCal = rawActiveEdge * shrunkBullCond;
+  let pSellCal = rawActiveEdge * (1 - shrunkBullCond);
   if (calibration.enabled && oosObservations.length >= 12) {
     const calCondShare = clamp(calibration.calibratedConfidence / 100, 0.35, 0.94);
-    const activeEdge = rawPred.pBuy + rawPred.pSell;
-    if (rawPred.pBullCond >= 0.5) {
+    const activeEdge = rawActiveEdge;
+    if (shrunkBullCond >= 0.5) {
       pBuyCal = activeEdge * calCondShare;
       pSellCal = activeEdge * (1 - calCondShare);
     } else {
@@ -1194,13 +1320,16 @@ export function runWalkForwardMLPredictor(
   }
 
   const [mlBuyProb, mlSellProb, mlNoTradeProb] = roundDistribution(pBuyCal, pSellCal, rawPred.pNoTrade);
-  const oosCap = oosAccuracy >= 55 ? 0.66 : oosAccuracy >= 52 ? 0.48 : 0.25;
-  const moderateCap = oosAccuracy >= 72 ? 0.62 : 0.44;
+  // A uniform 3-class coin flip achieves Brier = 0.2222; do not grant high authority when ML fails to beat random.
+  const brierCap = brierScore <= 0.205 ? 0.62 : brierScore <= 0.215 ? 0.45 : brierScore <= 0.222 ? 0.24 : 0.12;
+  const oosCap = oosAccuracy >= 56 ? 0.62 : oosAccuracy >= 53 ? 0.40 : oosAccuracy >= 50 ? 0.20 : 0.12;
+  const moderateCap = oosAccuracy >= 65 ? 0.52 : 0.34;
   const riskAuthorityCap = Math.min(
+    brierCap,
     oosCap,
-    overfitRisk === 'HIGH' ? 0.25 : overfitRisk === 'MODERATE' ? moderateCap : 0.66
+    overfitRisk === 'HIGH' ? 0.15 : overfitRisk === 'MODERATE' ? moderateCap : 0.62
   );
-  const sampleAuthority = clamp(oosTotal / 70, 0.16, 0.66);
+  const sampleAuthority = clamp(oosTotal / 80, 0.12, 0.62);
   const authority = Math.min(riskAuthorityCap, sampleAuthority);
   const featTotal = featBuy + featSell + featNoTrade;
   const heuristicBuy = featTotal > 0 ? featBuy / featTotal : 0;

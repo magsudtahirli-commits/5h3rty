@@ -15,7 +15,7 @@ const inflightStrictRequests = new Map<string, Promise<OHLCV[] | null>>();
 const CACHE_TTL_MS = 8 * 60 * 1000; // 8 minutes
 const NEGATIVE_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes for dead/404/empty symbols
 const SPARK_PRICE_TTL_MS = 2 * 60 * 1000; // 2 minutes for quick last-price prefilter
-const MAX_CACHE_ENTRIES = 18000;
+const MAX_CACHE_ENTRIES = 24000;
 let yahooHostCounter = 0;
 const yahooHostCooldowns = [0, 0]; // independent per query1 / query2 host
 
@@ -588,7 +588,7 @@ export async function probeYahooSparkBatch(
   }
 
   const hosts = ['query1.finance.yahoo.com', 'query2.finance.yahoo.com'];
-  const WORKER_COUNT = Math.min(8, chunks.length);
+  const WORKER_COUNT = Math.min(24, chunks.length);
   let nextChunkIdx = 0;
 
   const markDead = (sym: string, ts: number) => {

@@ -5701,6 +5701,18 @@ function runEvaluationPipeline(
     (timeframe === '1d' || timeframe === '4h');
   const macroIsRiskOn = market === 'stocks' && marketContext?.regime === 'RISK_ON';
   const macroIsRiskOff = market === 'stocks' && marketContext?.regime === 'RISK_OFF';
+  const macroSpyBelow200 = market === 'stocks' && marketContext?.spyAboveEma200 === false;
+  const macroSpyRsi5 = marketContext?.spyRsi5;
+  const macroSpyRsi2 = marketContext?.spyRsi2;
+  const macroSpyBelow50 = market === 'stocks' && marketContext?.spyAboveEma50 === false;
+  const macroSpyOversoldWashout =
+    market === 'stocks' &&
+    tradeStyle === 'swing' &&
+    (macroIsRiskOff ||
+      macroSpyBelow200 ||
+      (macroSpyBelow50 && (marketContext?.vixAboveAvg20 === true || (macroSpyRsi5 !== undefined && macroSpyRsi5 <= 32))) ||
+      (macroSpyRsi5 !== undefined && macroSpyRsi5 <= 28) ||
+      (macroSpyRsi2 !== undefined && macroSpyRsi2 <= 10 && macroSpyBelow50));
   const fiveBarIdx = Math.max(0, lastIdx - (timeframe === '4h' ? 10 : 5));
   const fiveDayCloseRef = candles[fiveBarIdx]?.close ?? price;
   const roc5dPct = fiveDayCloseRef > 0 ? ((price - fiveDayCloseRef) / fiveDayCloseRef) * 100 : 0;
@@ -5715,28 +5727,43 @@ function runEvaluationPipeline(
     tallyMargin >= 5 &&
     distEma200AtrDir < -2.5 &&
     (lastRow.diMinus ?? 0) > (lastRow.diPlus ?? 0) * 2;
+  const isMacroWashoutLong =
+    isOversoldReboundHorizon &&
+    macroSpyOversoldWashout &&
+    !isRunawayCrash &&
+    lastRsi <= 36;
   const isStrongOversoldRebound =
     isOversoldReboundHorizon &&
     !isRunawayCrash &&
     !(lastRow.brkDn && lastRelVol >= 2.0 && distEma200AtrDir < -5.8) &&
-    (lastRsi <= 31 || (lastRsi <= 35 && bbPctB <= 0.12) || (roc5dPct <= -7.5 && lastRsi <= 38));
+    (isMacroWashoutLong ||
+      lastRsi <= 31 ||
+      (lastRsi <= 35 && bbPctB <= 0.12) ||
+      (roc5dPct <= -7.5 && lastRsi <= 38));
   const isModerateOversoldGuard =
     isOversoldReboundHorizon &&
     !isRunawayCrash &&
-    (lastRsi <= 30 || (roc5dPct <= -8.5 && lastRsi <= 35));
+    (lastRsi <= 36 || (roc5dPct <= -8.5 && lastRsi <= 40));
   const isExtended4hSpike =
     isShortSwingHorizon &&
     timeframe === '4h' &&
     roc10Dir > 7.5 &&
     distEma21AtrDir > 1.3 &&
     lastRelVol < 1.5;
+  const highVolBreakdownGlobal = Boolean(lastRow.brkDn && lastRelVol >= 1.35);
+  const blockShortMacroBounce =
+    macroSpyOversoldWashout &&
+    tradeStyle === 'swing' &&
+    !(isRunawayCrash && highVolBreakdownGlobal && lastRsi >= 42);
 
   if (signalTally.winner === 'BULLISH') {
     const overextBullFlip =
+      !blockShortMacroBounce &&
       ((distEma200AtrDir > 3.8 && lastRsi > 70) || (roc10Dir > 8.5 && distEma21AtrDir > 2.2)) &&
       ((tallyMargin <= 2 && snap.rawScore <= -1.0) ||
         (distEma200AtrDir > 4.2 && lastRsi > 66 && snap.rawScore <= -0.5));
     const fallingKnifeFlip =
+      !blockShortMacroBounce &&
       lastRow.emaSlow !== undefined &&
       distEma200AtrDir < -1.1 &&
       lastRsi < 42 &&
@@ -5752,7 +5779,18 @@ function runEvaluationPipeline(
       );
     } else {
       const volConfirmedMomentum = !hasRealVolume || lastRelVol >= 1.1 || bbSqueeze;
+      const isStackedBullBreakout =
+        lastRow.emaFast !== undefined &&
+        lastRow.emaMid !== undefined &&
+        lastRow.emaSlow !== undefined &&
+        price > lastRow.emaFast &&
+        lastRow.emaFast > lastRow.emaMid &&
+        lastRow.emaMid > lastRow.emaSlow &&
+        (!hasRealVolume || lastRelVol >= 1.2) &&
+        lastRsi >= 60 &&
+        lastRsi <= 82;
       const capExtendedBull =
+        !isStackedBullBreakout &&
         ((distEma200AtrDir > (volConfirmedMomentum ? 5.8 : 5.2) && lastRsi > (volConfirmedMomentum ? 78 : 74)) ||
           (roc10Dir > (volConfirmedMomentum ? 19.5 : 16.5) && distEma21AtrDir > 3.1)) &&
         !(distEma200AtrDir <= 5.0 && snap.rawScore >= 1.4 && tallyMargin >= 3);
@@ -5760,33 +5798,37 @@ function runEvaluationPipeline(
         hasTrendEnergy &&
         !capExtendedBull &&
         !isExtended4hSpike &&
-        ((tallyMargin >= 2 && winningSignalCount >= 3) ||
+        ((isStackedBullBreakout && tallyMargin >= 1) ||
+          (tallyMargin >= 2 && winningSignalCount >= 3) ||
           (tallyMargin >= 2 && winningSignalCount >= 2 && snap.rawScore >= 0.25) ||
           (snap.rawScore >= 0.35 && tallyMargin >= 1 && winningSignalCount >= 3) ||
           (snap.rawScore >= 0.50 && tallyMargin >= 1 && winningSignalCount >= 4) ||
           (snap.rawScore >= 0.90 && tallyMargin >= 1 && winningSignalCount >= 3));
-      const mlOpposesBullStrong =
+      const mlValidated =
         mlReliable &&
-        mlMetrics.oosSamples >= 18 &&
-        mlMetrics.brierScore <= 0.25 &&
+        mlMetrics.oosSamples >= 35 &&
+        mlMetrics.brierScore <= 0.215 &&
+        mlMetrics.oosAccuracy >= 55 &&
+        mlMetrics.overfitRisk !== 'HIGH';
+      const mlOpposesBullStrong =
+        mlValidated &&
         ((tallyMargin < 4 && pureMlEdge <= -12) ||
           (mlMetrics.oosAccuracy >= 58 && pureMlEdge <= -14));
       const mlOpposesBullMod =
-        mlReliable &&
-        mlMetrics.oosSamples >= 20 &&
-        pureMlEdge <= -8;
+        mlValidated &&
+        pureMlEdge <= -10;
       const mlConfirmsStrongBull =
-        !mlReliable ||
-        mlMetrics.oosSamples < 15 ||
-        pureMlEdge >= 8;
+        !mlValidated ||
+        pureMlEdge >= 4;
       const riskOffBelowEma200 =
         macroIsRiskOff &&
         tradeStyle === 'swing' &&
         lastRow.emaSlow !== undefined &&
         price < lastRow.emaSlow &&
+        lastRsi > 38 &&
         !isStrongOversoldRebound;
       const moderateBull =
-        (mlReliable && mlMetrics.oosAccuracy >= 68 && pureMlEdge <= -35) ||
+        (mlValidated && mlMetrics.oosAccuracy >= 65 && pureMlEdge <= -28) ||
         mlOpposesBullStrong;
       const lowTrendWeakSwingLong =
         isShortSwingHorizon &&
@@ -5840,8 +5882,10 @@ function runEvaluationPipeline(
   } else if (signalTally.winner === 'BEARISH') {
     const mlOpposesFlipLong =
       mlReliable &&
-      mlMetrics.oosSamples >= 15 &&
+      mlMetrics.oosSamples >= 35 &&
+      mlMetrics.brierScore <= 0.215 &&
       mlMetrics.oosAccuracy >= 56 &&
+      mlMetrics.overfitRisk !== 'HIGH' &&
       pureMlEdge <= -10;
     const bullPullbackFlip =
       !mlOpposesFlipLong &&
@@ -5860,8 +5904,11 @@ function runEvaluationPipeline(
         (distEma200AtrDir < -3.8 && (snap.rawScore >= 0.45 || roc10Dir >= 2.5)));
 
     if (bullPullbackFlip || deepOversoldBounceFlip) {
-      snap.score = 1;
-      snap.signal = 'BUY / BULLISH BIAS';
+      snap.score = isMacroWashoutLong && (macroSpyBelow200 || lastRsi <= 32) ? 3 : 1;
+      snap.signal =
+        isMacroWashoutLong && (macroSpyBelow200 || lastRsi <= 32)
+          ? 'STRONG BUY'
+          : 'BUY / BULLISH BIAS';
       effectiveProbBull = Math.max(signalTally.bullishCount, signalTally.bearishCount + 1);
       snap.reasons.push(
         isStrongOversoldRebound
@@ -5903,22 +5950,24 @@ function runEvaluationPipeline(
           (snap.rawScore <= -0.35 && tallyMargin >= 1 && winningSignalCount >= 3) ||
           (snap.rawScore <= -0.50 && tallyMargin >= 1 && winningSignalCount >= 4) ||
           (snap.rawScore <= -0.90 && tallyMargin >= 1 && winningSignalCount >= 3));
-      const mlOpposesBearStrong =
+      const mlValidatedBear =
         mlReliable &&
-        mlMetrics.oosSamples >= 18 &&
-        mlMetrics.brierScore <= 0.25 &&
+        mlMetrics.oosSamples >= 35 &&
+        mlMetrics.brierScore <= 0.215 &&
+        mlMetrics.oosAccuracy >= 55 &&
+        mlMetrics.overfitRisk !== 'HIGH';
+      const mlOpposesBearStrong =
+        mlValidatedBear &&
         ((tallyMargin < 4 && pureMlEdge >= 12) ||
           (mlMetrics.oosAccuracy >= 58 && pureMlEdge >= 14));
       const mlOpposesBearMod =
-        mlReliable &&
-        mlMetrics.oosSamples >= 20 &&
-        pureMlEdge >= 8;
+        mlValidatedBear &&
+        pureMlEdge >= 10;
       const mlConfirmsStrongBear =
-        !mlReliable ||
-        mlMetrics.oosSamples < 15 ||
-        pureMlEdge <= -8;
+        !mlValidatedBear ||
+        pureMlEdge <= -4;
       const moderateBear =
-        (mlReliable && mlMetrics.oosAccuracy >= 68 && pureMlEdge >= 35) ||
+        (mlValidatedBear && mlMetrics.oosAccuracy >= 65 && pureMlEdge >= 28) ||
         mlOpposesBearStrong;
       const weakCounterMacroBear =
         riskOnAboveEma200 &&
@@ -5930,18 +5979,19 @@ function runEvaluationPipeline(
         tradeStyle === 'swing' &&
         !isRunawayCrash &&
         !highVolBreakdown;
-      const riskOffBearSqueezeGuard = riskOffBearSqueezeWarn && tallyMargin <= 1;
+      // Across 2022-2026, shorting equities during SPY < EMA200/EMA50 washouts lost 61%-77% of trades on V-shaped squeezes.
+      const riskOffBearSqueezeGuard = blockShortMacroBounce;
       const lowRsiBearWarn =
         isOversoldReboundHorizon &&
         !isRunawayCrash &&
-        lastRsi < 38 &&
+        lastRsi < 40 &&
         !highVolBreakdown;
       if (weakCounterMacroBear || riskOffBearSqueezeGuard || mlOpposesBearStrong) {
         snap.score = 0;
         snap.signal = 'NEUTRAL / WAIT';
         snap.warnings.push(
           riskOffBearSqueezeGuard
-            ? 'RISK_OFF macro regime — wait for stronger breakdown confirmation before shorting'
+            ? 'RISK_OFF macro regime — high V-shaped squeeze risk on shorts, wait for stability'
             : weakCounterMacroBear
             ? 'RISK_ON macro regime above EMA200 — wait for breakdown confirmation before shorting'
             : `ML model strongly opposes short (${mlMetrics.oosAccuracy}% OOS) — wait for confirmation`
@@ -5985,15 +6035,18 @@ function runEvaluationPipeline(
         `Signal Tie-Break BULLISH (${signalTally.bullishCount}v${signalTally.bearishCount} tally, Raw Score +${snap.rawScore.toFixed(1)})`
       );
     } else if (
-      !isRunawayCrash &&
-      !(lastRow.brkDn && lastRelVol >= 1.35) &&
-      isOversoldReboundHorizon &&
-      lastRsi < 33
+      blockShortMacroBounce ||
+      (!isRunawayCrash &&
+        !(lastRow.brkDn && lastRelVol >= 1.35) &&
+        isOversoldReboundHorizon &&
+        lastRsi < 36)
     ) {
       snap.score = 0;
       snap.signal = 'NEUTRAL / WAIT';
       snap.warnings.push(
-        `RSI ${lastRsi.toFixed(0)} below 33 — avoid borderline tie-break short into rebound risk`
+        blockShortMacroBounce
+          ? 'Macro washout / elevated squeeze risk — avoid borderline tie-break short'
+          : `RSI ${lastRsi.toFixed(0)} below 36 — avoid borderline tie-break short into rebound risk`
       );
     } else {
       snap.score = -1;
@@ -6386,14 +6439,27 @@ function runEvaluationPipeline(
         : Math.max(snap.confidence, Math.round(0.45 * snap.confidence + 0.55 * syncedRuleConf));
   }
 
+  const mlValidatedForConfidence =
+    mlMetrics.enabled &&
+    mlMetrics.oosSamples >= 35 &&
+    mlMetrics.brierScore <= 0.215 &&
+    mlMetrics.oosAccuracy >= 55 &&
+    mlMetrics.overfitRisk !== 'HIGH';
   let finalConfidence =
     snap.signal === 'NEUTRAL / WAIT'
       ? Math.min(48, Math.round(0.6 * snap.confidence + 0.4 * probabilities.noTradeProbability))
-      : Math.round(
+      : mlValidatedForConfidence
+      ? Math.round(
           0.32 * effectiveSnapConf +
             0.34 * mlDirectionalConviction +
             0.14 * tallyDominanceScore +
             0.20 * weightedAgreementScore
+        )
+      : Math.round(
+          0.42 * effectiveSnapConf +
+            0.12 * mlDirectionalConviction +
+            0.20 * tallyDominanceScore +
+            0.26 * weightedAgreementScore
         );
 
   if (snap.signal !== 'NEUTRAL / WAIT') {

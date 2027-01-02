@@ -236,11 +236,18 @@ const RET_FEAT_DIM = 5;
  * Solves A * x = b for a small square linear system (n <= 12) via Gaussian elimination
  * with partial pivoting. Returns null if the system is near-singular.
  */
+const _retDim = RET_FEAT_DIM + 1;
+const _retXtx = new Float64Array(_retDim * _retDim);
+const _retXty = new Float64Array(_retDim);
+const _lsA = new Float64Array(_retDim * _retDim);
+const _lsB = new Float64Array(_retDim);
+const _retEnsembleCache = new WeakMap<OHLCV[], Map<string, WalkForwardReturnEstimate>>();
+
 function solveSmallLinearSystem(matrix: Float64Array, rhs: Float64Array, n: number): Float64Array | null {
-  const a = new Float64Array(n * n);
-  const b = new Float64Array(n);
-  a.set(matrix);
-  b.set(rhs);
+  const a = n <= _retDim ? _lsA : new Float64Array(n * n);
+  const b = n <= _retDim ? _lsB : new Float64Array(n);
+  for (let i = 0; i < n * n; i++) a[i] = matrix[i];
+  for (let i = 0; i < n; i++) b[i] = rhs[i];
 
   for (let col = 0; col < n; col++) {
     let pivotRow = col;
@@ -320,16 +327,23 @@ interface WalkForwardReturnEstimate {
   stableCloseVolPct: number;
 }
 
-function pickWeightedQuantile(arr: Array<{ val: number; w: number }>, q: number): number {
-  if (arr.length === 0) return 0;
-  const sorted = [...arr].sort((a, b) => a.val - b.val);
-  const totalW = sorted.reduce((acc, s) => acc + s.w, 0) || 1;
+function pickWeightedQuantileSorted(sorted: Array<{ val: number; w: number }>, totalW: number, q: number): number {
+  if (sorted.length === 0) return 0;
+  const invTotal = 1 / Math.max(totalW, 1e-8);
   let cumW = 0;
-  for (const s of sorted) {
-    cumW += s.w / Math.max(totalW, 1e-8);
-    if (cumW >= q) return s.val;
+  for (let i = 0; i < sorted.length; i++) {
+    cumW += sorted[i].w * invTotal;
+    if (cumW >= q) return sorted[i].val;
   }
   return sorted[sorted.length - 1].val;
+}
+
+function pickWeightedQuantile(arr: Array<{ val: number; w: number }>, q: number): number {
+  if (arr.length === 0) return 0;
+  arr.sort((a, b) => a.val - b.val);
+  let totalW = 0;
+  for (let i = 0; i < arr.length; i++) totalW += arr[i].w;
+  return pickWeightedQuantileSorted(arr, totalW || 1, q);
 }
 
 /**
@@ -346,6 +360,14 @@ function runCausalReturnEnsemble(
   direction: 'BUY' | 'SELL' | 'NO TRADE',
   fallbackVolPct: number
 ): WalkForwardReturnEstimate {
+  const lastCandle = candles[endIdx];
+  const cacheKey = `${candles.length}:${endIdx}:${lastCandle?.time ?? 0}:${lastCandle?.close ?? 0}:${effHorizonBars}:${direction}:${fallbackVolPct.toFixed(6)}`;
+  let perCandles = _retEnsembleCache.get(candles);
+  if (perCandles) {
+    const hit = perCandles.get(cacheKey);
+    if (hit) return hit;
+  }
+
   const nBars = endIdx + 1;
   const isSellDir = direction === 'SELL';
   const sqrtH = Math.sqrt(Math.max(1, effHorizonBars));
@@ -447,8 +469,10 @@ function runCausalReturnEnsemble(
     stride: number
   ): number | null => {
     if (trainEnd - trainStart < 18) return null;
-    const xtx = new Float64Array(dim * dim);
-    const xty = new Float64Array(dim);
+    const xtx = _retXtx;
+    const xty = _retXty;
+    xtx.fill(0);
+    xty.fill(0);
     let wTotal = 0;
 
     for (let b = trainStart; b <= trainEnd; b += stride) {
@@ -682,9 +706,13 @@ function runCausalReturnEnsemble(
     p50AbsClosePct = pickWeightedQuantile(absCloseSamples, 0.5);
   }
   if (mfeSamples.length >= 6) {
-    p50MfePct = Math.max(0.1, pickWeightedQuantile(mfeSamples, 0.5));
-    p68MfePct = pickWeightedQuantile(mfeSamples, 0.68);
-    p80MfePct = Math.max(p68MfePct * 1.12, pickWeightedQuantile(mfeSamples, 0.8));
+    mfeSamples.sort((a, b) => a.val - b.val);
+    let mfeW = 0;
+    for (let i = 0; i < mfeSamples.length; i++) mfeW += mfeSamples[i].w;
+    mfeW = mfeW || 1;
+    p50MfePct = Math.max(0.1, pickWeightedQuantileSorted(mfeSamples, mfeW, 0.5));
+    p68MfePct = pickWeightedQuantileSorted(mfeSamples, mfeW, 0.68);
+    p80MfePct = Math.max(p68MfePct * 1.12, pickWeightedQuantileSorted(mfeSamples, mfeW, 0.8));
   }
 
   const ridgeReturnPct =
@@ -720,7 +748,7 @@ function runCausalReturnEnsemble(
   const oosBiasPct =
     oosPredZ.length >= 4 ? round(oosSignedBiasSum / oosPredZ.length, 2) : null;
 
-  return {
+  const result: WalkForwardReturnEstimate = {
     signedReturnPct,
     ridgeReturnPct,
     kernelReturnPct,
@@ -737,6 +765,12 @@ function runCausalReturnEnsemble(
     sampleCount,
     stableCloseVolPct,
   };
+  if (!perCandles) {
+    perCandles = new Map<string, WalkForwardReturnEstimate>();
+    _retEnsembleCache.set(candles, perCandles);
+  }
+  perCandles.set(cacheKey, result);
+  return result;
 }
 
 /**

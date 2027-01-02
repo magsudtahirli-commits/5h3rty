@@ -889,17 +889,20 @@ export function runInstitutionalBacktest(
       baselineCfg,
       roundTripCostPct
     );
-    const candOos = simulateCausalWindow(
-      prep,
-      splitIdx,
-      holdoutSplitIdx,
-      scoreThreshold,
-      tradeStyle,
-      direction,
-      market,
-      bestInSampleCfg,
-      roundTripCostPct
-    );
+    const candOos =
+      bestInSampleCfg === baselineCfg
+        ? baseOos
+        : simulateCausalWindow(
+            prep,
+            splitIdx,
+            holdoutSplitIdx,
+            scoreThreshold,
+            tradeStyle,
+            direction,
+            market,
+            bestInSampleCfg,
+            roundTripCostPct
+          );
     const baseOosMean = summarizeTradeReturns(baseOos.trades).mean;
     const candOosMean = summarizeTradeReturns(candOos.trades).mean;
 
